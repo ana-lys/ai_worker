@@ -43,6 +43,13 @@ def generate_launch_description():
     dest_ip_arg = DeclareLaunchArgument('dest_ip', default_value='192.168.0.241')
     base_port_arg = DeclareLaunchArgument('base_port', default_value='9000')
     fps_arg = DeclareLaunchArgument('fps', default_value='15')
+    d405_width_arg = DeclareLaunchArgument(
+        'd405_width', default_value='640',
+        description='D405 depth + colour width. 640x480 default (4:3, ~78x63 deg FOV vs 480x270 ~89x58 deg). '
+                    'Depth and colour must share one size; 640x360 has no USB2 colour mode at 15 Hz')
+    d405_height_arg = DeclareLaunchArgument(
+        'd405_height', default_value='480',
+        description='D405 depth + colour height (480x270 = previous default)')
     enable_d405s_arg = DeclareLaunchArgument(
         'enable_d405s',
         default_value='true',
@@ -169,7 +176,11 @@ def generate_launch_description():
             rs_exec = os.path.join(get_package_prefix('ffw_stream'), 'lib', 'ffw_stream', 'realsense_udp_streamer')
             d405_flag = '--enable-d405s' if enable_d405s else '--disable-d405s'
             d435_flag = '--d435-rgb' if rgb_source == 'd435' else '--no-d435-rgb'
-            cmd = [rs_exec, dest_ip, base_port, d405_flag, d435_flag,
+            # positional: dest_ip base_port width height fps (fps = the shared launch fps)
+            cmd = [rs_exec, dest_ip, base_port,
+                   LaunchConfiguration('d405_width').perform(context),
+                   LaunchConfiguration('d405_height').perform(context),
+                   fps, d405_flag, d435_flag,
                    '--d435-fps', fps,
                    '--d435-codec', LaunchConfiguration('d435_codec').perform(context),
                    '--d435-apriltag-hz', LaunchConfiguration('d435_apriltag_hz').perform(context),
@@ -304,6 +315,8 @@ def generate_launch_description():
         dest_ip_arg,
         base_port_arg,
         fps_arg,
+        d405_width_arg,
+        d405_height_arg,
         enable_d405s_arg,
         dual_rgb_no_depth_arg,
         disable_left_d405_arg,
