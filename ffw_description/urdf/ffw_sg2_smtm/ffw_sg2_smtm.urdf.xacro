@@ -121,7 +121,11 @@
   <!-- Gazebo plugins/sensors -->
   <xacro:ffw_sg2_smtm_gazebo prefix="$(arg prefix)" />
 
-  <xacro:ffw_follower_body parent="$(arg prefix)base_link" prefix="$(arg prefix)">
+  <!-- Right wrist D405 on the SMTM 45 deg slanted mount = original mount rotated exactly 45 deg
+       about arm_r_link7 y (pitch 1.66678943569 + 0.78539816340), moved with the holder; matches
+       camera_r_link in ffw_collision_checker ffw_bg2_smtm.xml (generate_smtm.py) to 0.01 deg. -->
+  <xacro:ffw_follower_body parent="$(arg prefix)base_link" prefix="$(arg prefix)"
+    camera_r_xyz="0.116496 -0.021 -0.116346" camera_r_rpy="-1.57079632679 2.45218759909 0">
     <origin xyz="-0.0199 0 1.4316" rpy="0 0 0" />
   </xacro:ffw_follower_body>
 

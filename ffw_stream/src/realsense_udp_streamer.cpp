@@ -44,6 +44,7 @@
 // Build: colcon build --packages-select ffw_stream
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <csignal>
 #include <cstdlib>
@@ -618,13 +619,36 @@ void stream_camera_rgb(const std::string &serial, const std::string &dest_ip, in
   log("=== CAM RGB " + serial + " : stopped ===");
 }
 
+// sensor_msgs/CameraInfo from a RealSense stream's factory (firmware) calibration.
+// D400 OEM calibration is Brown-Conrady with 5 coefficients (k1 k2 p1 p2 k3) =
+// ROS "plumb_bob"; any other model is logged by the caller and still copied.
+sensor_msgs::msg::CameraInfo camera_info_from_rs(const rs2_intrinsics &intr,
+                                                 const std::string &frame_id) {
+  sensor_msgs::msg::CameraInfo ci;
+  ci.header.frame_id = frame_id;
+  ci.width = intr.width;
+  ci.height = intr.height;
+  ci.distortion_model = "plumb_bob";
+  ci.k[0] = intr.fx; ci.k[2] = intr.ppx;
+  ci.k[4] = intr.fy; ci.k[5] = intr.ppy;
+  ci.k[8] = 1.0;
+  ci.d.assign(intr.coeffs, intr.coeffs + 5);
+  ci.r[0] = ci.r[4] = ci.r[8] = 1.0;  // identity rectification
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) ci.p[r * 4 + c] = ci.k[r * 3 + c];
+    ci.p[r * 4 + 3] = 0.0;
+  }
+  return ci;
+}
+
 void stream_camera(const std::string &serial, int index,
                    const std::string &dest_ip, int depth_port, int ir_port,
                    int width, int height, int fps,
                    ffw_stream::depth_curve::Params depth_params,
                    bool mjpeg = false, bool rgb_mode = false, int color_exposure_us = -1,
                    int color_wb = -1, bool enable_depth = true,
-                   std::string depth_codec = "zstd", int depth_zstd_level = 1) {
+                   std::string depth_codec = "zstd", int depth_zstd_level = 1,
+                   rclcpp::Node::SharedPtr node = nullptr) {
   // depth_codec: "zstd" / "raw" = lossless Z16 over plain UDP (depth_udp.hpp);
   // "mjpeg8" = 8-bit curve-mapped depth through the same GStreamer codec as RGB.
   const bool depth_z16 = (depth_codec != "mjpeg8");
@@ -804,6 +828,83 @@ void stream_camera(const std::string &serial, int index,
       }
     }
     init_lock.unlock();
+
+    // Factory intrinsics of the streamed image (RGB, or IR1 in IR mode), read from
+    // the camera firmware, latched on /left_camera/camera_info (CAM0) or
+    // /right_camera/camera_info (CAM1) and refreshed at 1 Hz. frame_id = the URDF
+    // optical frame of that D405 (camera_l / camera_r in ffw_follower_body.xacro).
+    // The image is sent at exactly this resolution (no crop/resize before encoding).
+    // With depth on, the same for the depth stream on /<side>_camera/depth/camera_info
+    // (frame camera_<l|r>_depth_optical_frame), and the firmware depth -> image
+    // extrinsic is logged (URDF assumes identity: realsense d405 macro offsets 0).
+    rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr d405_info_pub, d405_depth_info_pub;
+    rclcpp::TimerBase::SharedPtr d405_info_timer;
+    if (node && (index == 0 || index == 1)) {
+      const std::string side = index == 0 ? "left" : "right";
+      const std::string frame = std::string(index == 0 ? "camera_l" : "camera_r") +
+                                (rgb_mode ? "_color_optical_frame" : "_infra1_optical_frame");
+      auto vsp = (rgb_mode ? profile.get_stream(RS2_STREAM_COLOR)
+                           : profile.get_stream(RS2_STREAM_INFRARED, 1))
+                     .as<rs2::video_stream_profile>();
+      const rs2_intrinsics intr = vsp.get_intrinsics();
+      auto ci = std::make_shared<sensor_msgs::msg::CameraInfo>(camera_info_from_rs(intr, frame));
+      d405_info_pub = node->create_publisher<sensor_msgs::msg::CameraInfo>(
+          "/" + side + "_camera/camera_info", rclcpp::QoS(1).transient_local().reliable());
+      ci->header.stamp = node->now();
+      d405_info_pub->publish(*ci);
+      std::shared_ptr<sensor_msgs::msg::CameraInfo> dci;
+      if (enable_depth) {
+        auto dsp = profile.get_stream(RS2_STREAM_DEPTH).as<rs2::video_stream_profile>();
+        const rs2_intrinsics dintr = dsp.get_intrinsics();
+        const std::string dframe = std::string(index == 0 ? "camera_l" : "camera_r") + "_depth_optical_frame";
+        dci = std::make_shared<sensor_msgs::msg::CameraInfo>(camera_info_from_rs(dintr, dframe));
+        d405_depth_info_pub = node->create_publisher<sensor_msgs::msg::CameraInfo>(
+            "/" + side + "_camera/depth/camera_info", rclcpp::QoS(1).transient_local().reliable());
+        dci->header.stamp = ci->header.stamp;
+        d405_depth_info_pub->publish(*dci);
+        std::ostringstream od;
+        od << std::fixed << std::setprecision(3) << "CAM" << index << " " << serial << " : published /"
+           << side << "_camera/depth/camera_info (firmware calib, model "
+           << rs2_distortion_to_string(dintr.model) << ") " << dintr.width << "x" << dintr.height
+           << " fx=" << dintr.fx << " fy=" << dintr.fy << " cx=" << dintr.ppx << " cy=" << dintr.ppy
+           << " d=[" << dintr.coeffs[0] << " " << dintr.coeffs[1] << " " << dintr.coeffs[2] << " "
+           << dintr.coeffs[3] << " " << dintr.coeffs[4] << "] frame=" << dframe;
+        log(od.str());
+        // Firmware extrinsic depth -> streamed image (rotation column-major, translation m).
+        try {
+          const rs2_extrinsics ex = dsp.get_extrinsics_to(vsp);
+          const double tr = ex.rotation[0] + ex.rotation[4] + ex.rotation[8];
+          const double ang_deg = std::acos(std::clamp((tr - 1.0) / 2.0, -1.0, 1.0)) * 180.0 / M_PI;
+          std::ostringstream oe;
+          oe << std::setprecision(6) << "CAM" << index << " " << serial << " : firmware extrinsic depth -> "
+             << (rgb_mode ? "color" : "infra1") << ": rotation " << ang_deg << " deg, translation ["
+             << ex.translation[0] * 1000.0 << " " << ex.translation[1] * 1000.0 << " "
+             << ex.translation[2] * 1000.0 << "] mm, R(col-major)=[";
+          for (int k = 0; k < 9; ++k) oe << ex.rotation[k] << (k < 8 ? " " : "]");
+          log(oe.str());
+        } catch (const rs2::error &e) {
+          log("CAM" + std::to_string(index) + " : depth extrinsic query failed: " + e.what());
+        }
+      }
+      d405_info_timer = node->create_wall_timer(std::chrono::seconds(1),
+          [node, ci, dci, pub = d405_info_pub, dpub = d405_depth_info_pub] {
+        ci->header.stamp = node->now();
+        pub->publish(*ci);
+        if (dci && dpub) {
+          dci->header.stamp = ci->header.stamp;
+          dpub->publish(*dci);
+        }
+      });
+      std::ostringstream os;
+      os << std::fixed << std::setprecision(3) << "CAM" << index << " " << serial
+         << " : published /" << side << "_camera/camera_info (firmware calib, "
+         << (rgb_mode ? "color" : "infra1") << ", model " << rs2_distortion_to_string(intr.model)
+         << ") " << intr.width << "x" << intr.height << " fx=" << intr.fx << " fy=" << intr.fy
+         << " cx=" << intr.ppx << " cy=" << intr.ppy << " d=[" << intr.coeffs[0] << " "
+         << intr.coeffs[1] << " " << intr.coeffs[2] << " " << intr.coeffs[3] << " "
+         << intr.coeffs[4] << "] frame=" << frame;
+      log(os.str());
+    }
 
     size_t second_bpp = rgb_mode ? 3 : 1;
     std::vector<uint8_t> depth8(width * height, 0);
@@ -1203,7 +1304,7 @@ int main(int argc, char **argv) {
       threads.emplace_back(stream_camera, serials[i], cam_idx,
                            dest_ip, depth_port, ir_port, width, height, fps,
                            depth_params, mjpeg, rgb_mode, color_exposure_us, color_wb,
-                           enable_depth, depth_codec, depth_zstd_level);
+                           enable_depth, depth_codec, depth_zstd_level, node);
       cam_idx++;
     }
   }

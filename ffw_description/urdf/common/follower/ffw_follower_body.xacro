@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
 
-   <xacro:macro name="ffw_follower_body" params="prefix parent *origin">
+   <xacro:macro name="ffw_follower_body" params="prefix parent *origin camera_r_xyz:='0.108236 -0.021 -0.062552' camera_r_rpy:='-1.57079632679 1.66678943569 0'">
+   <!-- camera_r_xyz / camera_r_rpy = right wrist D405 mount (bottom screw frame in arm_r_link7).
+        Default = original wrist; ffw_sg2_smtm passes the 45 deg slanted SMTM mount. -->
 
       <xacro:include filename="$(find realsense2_description)/urdf/_d405.urdf.xacro" />
       <xacro:include filename="$(find ffw_description)/urdf/common/follower/zedm.urdf.xacro" />
@@ -582,7 +584,7 @@
          </inertial>
       </link>
       <xacro:sensor_d405 parent="${prefix}arm_r_link7" use_nominal_extrinsics="false" name="${prefix}camera_r">
-         <origin xyz="0.108236 -0.021 -0.062552" rpy="-1.57079632679 1.66678943569 0"/>
+         <origin xyz="${camera_r_xyz}" rpy="${camera_r_rpy}"/>
       </xacro:sensor_d405>
 
    </xacro:macro>
