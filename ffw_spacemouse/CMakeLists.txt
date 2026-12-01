@@ -86,6 +86,7 @@ install(PROGRAMS
   scripts/quest_pose_watchdog.py
   scripts/quest_to_ros2.py
   scripts/receiver_quest.py
+  scripts/record_joint_motion.py
   scripts/test_buttons.py
   DESTINATION lib/${PROJECT_NAME}
 )

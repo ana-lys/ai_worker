@@ -50,9 +50,9 @@ Message roles (leRobot-style separation):
 Payload layouts:
 
 Obs         (gateway_node -> controller, PUB on tcp://*:STATE_PORT)
-    layout: 89 doubles = 712 bytes, joint block FIRST (index 0 ==
+    layout: 131 doubles = 1048 bytes, joint block FIRST (index 0 ==
     arm_l_joint1, mirroring a recorded ffw_il_recorder state.csv row), then
-    the EE + grippers block at the tail:
+    the EE + grippers block, then the marker-frame block at the tail:
       Joint block [0:75]  -- all N_JOINT_STATE joints in JOINT_STATE_NAMES
       order (the wire contract below):
         [0:25]   joint_pos    (rad / m)
@@ -63,6 +63,67 @@ Obs         (gateway_node -> controller, PUB on tcp://*:STATE_PORT)
         [81]     grip0 (0.0 open .. 1.0 close)   right arm gripper
         [82:88]  ee1  (x, y, z, rx, ry, rz)      left arm
         [88]     grip1 (0.0 open .. 1.0 close)   left arm gripper
+      Marker-frame block [89:131] -- one shared transform, then per-arm
+      blocks (18 doubles/arm), same "shared context first" ordering as
+      Priv's HeadCamTf-before-EEDelta below:
+        [89:95]    base_marker (x, y, z, roll, pitch, yaw) -- the resolved
+                   lookup_transform(MARKER_FRAME, EE_GOAL_FRAME): base_link's
+                   own pose (position + RPY) as seen from marker_frame, i.e.
+                   "where the robot base sits relative to the tag" this
+                   tick. MARKER_FRAME/EE_GOAL_FRAME are gateway_node
+                   constants ("marker_frame" / "base_link") that MUST stay
+                   in sync, by hand, with
+                   ffw_collision_checker/scripts/ik_solver_cli.py's
+                   GLOBAL_LIMIT_FRAME/EE_GOAL_FRAME and joy_hand.cpp's
+                   "ee_goal_frame" param -- see the caveat below. Holds the
+                   last resolved value (does not zero) while the marker is
+                   briefly out of view; all-zeros only until the very first
+                   resolution.
+        [95:101]   ee0_marker (x, y, z, roll, pitch, yaw)   right arm EE
+                   pose, transformed into MARKER_FRAME using the SAME
+                   lookup as base_marker above (see the caveat below).
+                   MARKER_FRAME is the AprilTag board broadcast by
+                   ffw_odom's marker_frame_broadcaster -- the same
+                   physically-anchored frame the CLI's global limit-profile
+                   wizard records into. Chosen over "map" because "map" can
+                   drift with odometry/EKF while marker_frame is a fixed
+                   external reference.
+        [101:113]  diff0 (12) -- signed margin to the active GLOBAL
+                   (marker-frame) limit-profile box for the right arm,
+                   interleaved per axis exactly like the "/teleop/
+                   limit_profile setg" wire bounds and limit_profiles.txt:
+                     x_lo, x_hi, y_lo, y_hi, z_lo, z_hi,
+                     roll_lo, roll_hi, pitch_lo, pitch_hi, yaw_lo, yaw_hi
+                   where *_lo = value - box_min and *_hi = box_max - value
+                   (both positive while inside the box; the sign flips the
+                   instant that axis is out of bounds). If no global profile
+                   is active for this arm, OR the marker isn't currently
+                   visible (the mapper itself fails OPEN -- does not clamp
+                   -- in exactly that case; see joy_hand.cpp
+                   apply_global_limit_profile), every value in this block
+                   reads as NO_LIMIT_DIFF rather than 0.0, so "unconstrained"
+                   is never confused with "sitting on the boundary".
+        [113:119]  ee1_marker  same as ee0_marker, left arm
+        [119:131]  diff1       same as diff0, left arm
+      base_marker/ee_marker/diff are DERIVED, not independent sensor
+      readings -- same "give the network a task-relevant restatement
+      instead of making it learn the transform/subtraction" rationale as
+      ee0/ee1 (FK-derivable from the arm joint_pos entries) and grip0/grip1
+      (a normalized restatement of the raw gripper joint_pos entries)
+      above.
+      CAVEAT: ee0_marker/ee1_marker/diff0/diff1 transform the achieved pose
+      (published with header.frame_id "map") using a lookup whose SOURCE
+      frame is EE_GOAL_FRAME ("base_link"), not "map" -- deliberately
+      replicating joy_hand.cpp's own apply_global_limit_profile(), which
+      composes through its "ee_goal_frame" param under the same assumption
+      (see that file's "assumed native frame of ee_goal_" comment). This is
+      NOT a rigorous map->base_link->marker_frame composition; it matches
+      what the mapper actually enforces (the goal of this block) rather
+      than being independently TF-correct. The two should coincide now
+      that the map-frame EKF is disabled by default (map and base_link
+      differ by at most a static offset, not a drifting one) -- if that
+      ever changes, this block will silently diverge from a true TF
+      composition, though it will still match the live clamp.
     ee0/ee1 are the two current end-effector poses (position + RPY
     orientation, see the RPY convention below). grip0/grip1 are the
     normalized gripper openings, matching the spacemouse/quest trigger
@@ -70,8 +131,11 @@ Obs         (gateway_node -> controller, PUB on tcp://*:STATE_PORT)
     the robot's /joint_states for all N_JOINT_STATE joints; the gateway
     reorders into JOINT_STATE_NAMES order (0.0-fill for any joint missing),
     so the layout is stable regardless of broadcaster ordering. effort is
-    the measured motor current (Dynamixel Present Current, in A) -- not a
-    controller-computed torque; the base wheel drives run through a
+    the measured motor current (Dynamixel Present Current) -- not a
+    controller-computed torque. Arm joints are converted to A by the gateway
+    (the driver's raw /joint_states effort is YM080 current/13 and YM070
+    current/25 in 0.01 A counts, PH42 J7 in mA); other joints are relayed raw
+    (grippers / lift / head in their driver units); the base wheel drives run through a
     virtual_dxl interface whose effort may be 0.0 / low-fidelity.
 
 Priv        (gateway_node -> controller, PUB on tcp://*:PRIV_PORT)
@@ -224,6 +288,23 @@ N_JOINT_STATE = len(JOINT_STATE_NAMES)  # 25
 GRIP_R_JOINT_IDX = JOINT_STATE_NAMES.index("gripper_r_joint1")  # 15
 GRIP_L_JOINT_IDX = JOINT_STATE_NAMES.index("gripper_l_joint1")  # 14
 
+# Sentinel for the Obs marker-frame diff block (see the docstring): an arm
+# with no active global limit profile, or one whose marker is currently out
+# of view, has every diff_lo/diff_hi in its block read as this constant
+# instead of 0.0 -- 0.0 would be indistinguishable from "sitting exactly on
+# the boundary". 10.0 (meters or radians) is far past any real box on this
+# robot, so it reads unambiguously as "no boundary nearby" without putting
+# inf/nan on the wire.
+NO_LIMIT_DIFF = 10.0
+
+# Layout of the Obs marker-frame block appended after the existing 89-double
+# joint+EE block (see the docstring): one shared base_marker (6), then
+# per-arm ee_marker (6) + diff (12).
+_BASE_MARKER_LEN = 6
+_EE_MARKER_LEN = 6
+_LIMIT_DIFF_LEN = 12
+_ARM_MARKER_LEN = _EE_MARKER_LEN + _LIMIT_DIFF_LEN  # 18
+
 # Header: type (int32) + timestamp (float64) = 12 bytes, little-endian.
 _HEADER = struct.Struct("<id")
 
@@ -234,7 +315,10 @@ _HEADER = struct.Struct("<id")
 # it is no longer a byte-identical prefix of the frame. The decoder still
 # dispatches on the header type id.
 _CTRL_STRUCT = struct.Struct("<14d")                        # 112 bytes
-_OBS_STRUCT = struct.Struct("<" + "d" * (3 * N_JOINT_STATE + 14))  # 712 bytes
+_OBS_BASE_LEN = 3 * N_JOINT_STATE + 14  # 89: joint block + EE/grippers block
+_OBS_STRUCT = struct.Struct(
+    "<" + "d" * (_OBS_BASE_LEN + _BASE_MARKER_LEN + 2 * _ARM_MARKER_LEN))
+# 131 doubles, 1048 bytes
 _PRIV_STRUCT = struct.Struct("<" + "d" * (16 + 12) + "i")   # 228 bytes (28 doubles + mode int32)
 _OVERRIDE_STRUCT = struct.Struct("<" + "d" * N_JOINT_STATE)   # 200 bytes
 _RECORD_STRUCT = struct.Struct("<i")                         # 4 bytes
@@ -242,7 +326,7 @@ _SET_MODE_STRUCT = struct.Struct("<i")                        # 4 bytes
 
 # Expected frame size per type (header + payload), for length validation.
 _FRAME_SIZES = {
-    MSG_OBS: _HEADER.size + _OBS_STRUCT.size,              # 724 B
+    MSG_OBS: _HEADER.size + _OBS_STRUCT.size,              # 1060 B
     MSG_CONTROL_CMD: _HEADER.size + _CTRL_STRUCT.size,     # 124 B
     MSG_PRIV: _HEADER.size + _PRIV_STRUCT.size,            # 240 B
     MSG_OVERRIDE: _HEADER.size + _OVERRIDE_STRUCT.size,    # 212 B
@@ -276,25 +360,49 @@ def _unframe(data, msg_type, name):
 
 
 class Obs:
-    """One complete observation: dual EE poses + grippers + joint state.
+    """One complete observation: dual EE poses + grippers + joint state +
+    marker-frame EE pose/limit-diff.
 
     ee = (ee0, ee1), each a 6-tuple pose (x, y, z, rx, ry, rz);
     gripper = (grip0, grip1), each in [0, 1] -- 0.0 = open, 1.0 = close;
     joint_pos / joint_vel / joint_effort are lists of length N_JOINT_STATE
     in JOINT_STATE_NAMES order.
 
+    base_marker is a 6-tuple pose (x, y, z, roll, pitch, yaw): base_link's
+    own pose as seen from MARKER_FRAME (see the module docstring's CAVEAT
+    for the exact transform chain) -- shared context, not per-arm, same
+    role as Priv.matrix. Defaults to zeros until gateway_node has resolved
+    the transform at least once.
+
+    ee_marker = (ee0_marker, ee1_marker), each a 6-tuple pose (x, y, z,
+    roll, pitch, yaw) in MARKER_FRAME. Defaults to zeros until gateway_node
+    has resolved the transform at least once.
+
+    limit_diff = (diff0, diff1), each a 12-tuple of signed margins to the
+    active GLOBAL limit-profile box, interleaved per axis (x_lo, x_hi,
+    y_lo, y_hi, z_lo, z_hi, roll_lo, roll_hi, pitch_lo, pitch_hi, yaw_lo,
+    yaw_hi) -- see the module docstring. Defaults to NO_LIMIT_DIFF
+    ("unconstrained"), matching the no-profile-active semantics.
+
     Keepers of the old drain_ee surface read .ee / .gripper and ignore the
     joint block; nothing else changes for them.
     """
 
-    __slots__ = ("ee", "gripper", "joint_pos", "joint_vel", "joint_effort")
+    __slots__ = ("ee", "gripper", "joint_pos", "joint_vel", "joint_effort",
+                 "base_marker", "ee_marker", "limit_diff")
 
-    def __init__(self, ee=((0.0,) * 6, (0.0,) * 6), gripper=(0.0, 0.0)):
+    def __init__(self, ee=((0.0,) * 6, (0.0,) * 6), gripper=(0.0, 0.0),
+                 base_marker=(0.0,) * 6,
+                 ee_marker=((0.0,) * 6, (0.0,) * 6),
+                 limit_diff=((NO_LIMIT_DIFF,) * 12, (NO_LIMIT_DIFF,) * 12)):
         self.ee = ee
         self.gripper = gripper
         self.joint_pos = [0.0] * N_JOINT_STATE
         self.joint_vel = [0.0] * N_JOINT_STATE
         self.joint_effort = [0.0] * N_JOINT_STATE
+        self.base_marker = base_marker
+        self.ee_marker = ee_marker
+        self.limit_diff = limit_diff
 
 
 class Priv:
@@ -393,10 +501,20 @@ def _delta_values(delta):
     return delta[0] + delta[1]
 
 
+def _marker_values(base_marker, ee_marker, limit_diff):
+    """Flatten the Obs marker-frame block into the 42-value wire order:
+    shared base_marker (6), then arm-contiguous ee_marker (6) + limit_diff
+    (12) per arm (see the module docstring)."""
+    return (tuple(base_marker)
+            + tuple(ee_marker[0]) + tuple(limit_diff[0])
+            + tuple(ee_marker[1]) + tuple(limit_diff[1]))
+
+
 def encode_obs(obs: Obs, ts=None) -> bytes:
     """Encode Obs, auto-stamping the send time if ts is None."""
     vals = list(obs.joint_pos + obs.joint_vel + obs.joint_effort)
     vals += _ctrl_values(obs.ee, obs.gripper)
+    vals += _marker_values(obs.base_marker, obs.ee_marker, obs.limit_diff)
     payload = _OBS_STRUCT.pack(*vals)
     return _frame(MSG_OBS, payload, ts)
 
@@ -412,6 +530,16 @@ def decode_obs(data: bytes):
     obs.joint_pos = list(vals[0:n])
     obs.joint_vel = list(vals[n:2 * n])
     obs.joint_effort = list(vals[2 * n:3 * n])
+    # Marker-frame block: shared base_marker (6), then per-arm ee_marker (6)
+    # + limit_diff (12) each.
+    b0 = _OBS_BASE_LEN                      # 89
+    m0 = b0 + _BASE_MARKER_LEN              # 95
+    d0 = m0 + _EE_MARKER_LEN                # 101
+    m1 = d0 + _LIMIT_DIFF_LEN               # 113
+    d1 = m1 + _EE_MARKER_LEN                # 119
+    obs.base_marker = vals[b0:m0]
+    obs.ee_marker = (vals[m0:d0], vals[m1:d1])
+    obs.limit_diff = (vals[d0:m1], vals[d1:d1 + _LIMIT_DIFF_LEN])
     return obs, ts
 
 

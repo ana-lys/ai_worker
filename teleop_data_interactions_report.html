@@ -146,7 +146,7 @@
 <tr><td class="k">/teleop_mode</td><td>std_msgs/String</td><td>joy_base (or logitech)</td><td>ARM/BASE switching context.</td></tr>
 <tr><td class="k">/joint_states</td><td>sensor_msgs/JointState</td><td>robot / Gazebo bridge</td><td>Real/current joint state for IK start point; feeds achieved-EE error.</td></tr>
 <tr><td class="k">/teleop_resync</td><td>std_msgs/Empty</td><td>joy_base</td><td>Re-sync IK after joint-state recovery.</td></tr>
-<tr><td class="k">/teleop_locks</td><td>std_msgs/String</td><td>supervisor</td><td>Comma list toggling joint soft locks (<code>soft_locked_joints_</code>, capture pending).</td></tr>
+<tr><td class="k">/teleop_locks</td><td>std_msgs/String</td><td>supervisor</td><td>Comma list toggling joint hard locks (<code>frozen_joints_</code>; zero velocity bounds in the IK QP).</td></tr>
 <tr><td class="k">/dynamic_obstacle_pose</td><td>geometry_msgs/PoseStamped</td><td>obstacle tracker</td><td>Latest obstacle pose for collision checks during solve.</td></tr>
 <tr><td class="k">/leader/joystick_controller_left/joint_trajectory</td><td>trajectory_msgs/JointTrajectory</td><td>joy_base / logitech / solver head out</td><td>Head-joint feedback (<code>head_joint1/2</code> → <code>latest_head_pos_</code>), skipped while solving to home.</td></tr>
 </table>

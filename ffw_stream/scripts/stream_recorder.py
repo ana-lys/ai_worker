@@ -40,6 +40,10 @@ import sys
 import threading
 import time
 
+# ~/.bashrc exports QT_QPA_PLATFORM=x11 (for Chrome); Qt5 (cv2.imshow) only knows 'xcb'.
+if os.environ.get('QT_QPA_PLATFORM') == 'x11':
+    os.environ['QT_QPA_PLATFORM'] = 'xcb'
+
 import cv2
 import numpy as np
 
@@ -152,10 +156,7 @@ def depth_thread(port, sdir, latest, key, stop):
 
 
 def jpeg_thread(port, sdir, latest, key, stop):
-    import gi
-    gi.require_version('Gst', '1.0')
-    from gi.repository import Gst
-    Gst.init(None)
+    from gi.repository import Gst  # Gst.init() already done once in record()
     pipe = Gst.parse_launch(
         f'udpsrc port={port} reuse=false buffer-size=33554432 '
         'caps="application/x-rtp, media=video, encoding-name=JPEG, payload=26, clock-rate=90000" ! '
@@ -236,6 +237,14 @@ def record(args):
                   f, indent=1)
 
     stop = threading.Event()
+    # Init GStreamer once, here, before the threads: two jpeg threads calling
+    # Gst.init() concurrently race the plugin registry and one pipeline fails
+    # with 'no element "udpsrc"' (-> 0 frames for that RGB stream).
+    import gi
+    gi.require_version('Gst', '1.0')
+    from gi.repository import Gst
+    Gst.init(None)
+
     latest, dirs, threads = {}, {}, []
     for name, kind, port in streams:
         dirs[name] = StreamDir(out, name)

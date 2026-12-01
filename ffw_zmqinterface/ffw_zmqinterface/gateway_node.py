@@ -159,6 +159,7 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Float32
 from std_msgs.msg import String
 from ffw_spacemouse_msgs.msg import LeftControlOverride
+import tf2_ros
 
 import zmq
 
@@ -189,6 +190,30 @@ _GRIP_TOPIC = {0: "/quest/right/trigger", 1: "/quest/left/trigger"}
 # head_camera_tf_bridge republishes the resolved camera->control transform here;
 # the gateway forwards it as the Priv HeadCamTf block.
 _CAM_TF_TOPIC = "/head_camera_tf"
+# Obs marker-frame block (see protocol.py docstring): the physically-anchored
+# TF frame an AprilTag board broadcasts (ffw_odom's marker_frame_broadcaster)
+# and the same frame the CLI's global limit-profile wizard records into. MUST
+# stay in sync, by hand, with ffw_collision_checker/scripts/ik_solver_cli.py's
+# GLOBAL_LIMIT_FRAME -- no shared config file; if these drift, a "setg" whose
+# frame token doesn't match this constant is treated as "frame mismatch,
+# arm unconstrained" (see _on_limit_profile), never silently misapplied.
+_MARKER_FRAME = "marker_frame"
+# Source frame for the marker-frame TF lookup. Deliberately "base_link", NOT
+# the achieved-pose topics' own header.frame_id ("map") -- this replicates
+# joy_hand.cpp's own apply_global_limit_profile(), which composes through its
+# "ee_goal_frame" param (default "base_link") under the same assumption (see
+# that file's "assumed native frame of ee_goal_" comment), rather than doing
+# an independent, TF-rigorous map->base_link->marker_frame composition. The
+# goal here is to match what the mapper actually enforces, not to be
+# independently TF-correct -- see protocol.py's Obs docstring CAVEAT. MUST
+# stay in sync, by hand, with joy_hand.cpp's "ee_goal_frame" param and
+# ik_solver_cli.py's EE_GOAL_FRAME.
+_EE_GOAL_FRAME = "base_link"
+# /teleop/limit_profile action tokens this gateway tracks (see
+# _on_limit_profile): only the GLOBAL (marker-frame) profile matters for the
+# Obs diff block -- the local "set"/"clear" profile is in "map" frame, a
+# different reference than marker_frame, so it isn't observed here.
+_LIMIT_PROFILE_TOPIC = "/teleop/limit_profile"
 # Current gripper joints, for Obs EE-block feedback. Sensor_msgs/JointState.
 _JOINT_STATES_TOPIC = "/joint_states"
 # OverrideCmd -> the IK solver's qpos rail (ffw_ik_solver_teleop, mode B).
@@ -239,6 +264,19 @@ def _normalize_grip(radians, idx):
     return proto.clamp01((radians - lo) / (hi - lo))
 
 
+# /joint_states effort -> A for the arm joints (arm_<l|r>_joint<n>): the driver
+# reports YM080 (J1-3) current / 13 and YM070 (J4-6) current / 25 in 0.01 A
+# counts, and the PH42 (J7) in 1 mA counts. Same table as
+# ffw_peg_hole_env/effort.py EFF_TO_A; other joints pass through unchanged.
+_ARM_EFFORT_TO_A = (0.13, 0.13, 0.13, 0.25, 0.25, 0.25, 0.001)
+
+
+def _effort_to_amps(name, effort):
+    if name.startswith('arm_') and name[-1].isdigit():
+        return effort * _ARM_EFFORT_TO_A[int(name[-1]) - 1]
+    return effort
+
+
 def _reorder_joint_block(js_msg):
     """Reindex a sensor_msgs/JointState into JOINT_STATE_NAMES order.
 
@@ -247,12 +285,75 @@ def _reorder_joint_block(js_msg):
     """
     pos = dict(zip(js_msg.name, js_msg.position))
     vel = dict(zip(js_msg.name, js_msg.velocity))
-    eff = dict(zip(js_msg.name, js_msg.effort))
+    eff = {name: _effort_to_amps(name, e) for name, e in zip(js_msg.name, js_msg.effort)}
     return (
         [pos.get(name, 0.0) for name in proto.JOINT_STATE_NAMES],
         [vel.get(name, 0.0) for name in proto.JOINT_STATE_NAMES],
         [eff.get(name, 0.0) for name in proto.JOINT_STATE_NAMES],
     )
+
+
+def _quat_mul(q1, q2):
+    """Hamilton product q1 (x) q2, each an (x, y, z, w) tuple."""
+    x1, y1, z1, w1 = q1
+    x2, y2, z2, w2 = q2
+    return (
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    )
+
+
+def _quat_to_rotmat(q):
+    """3x3 rotation matrix (3 row tuples) from an (x, y, z, w) quaternion."""
+    x, y, z, w = q
+    return (
+        (1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+        (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+        (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)),
+    )
+
+
+def _transform_pos_quat(transform, pos, quat):
+    """Apply a geometry_msgs/TransformStamped to a (pos, quat) pair -- quat as
+    an (x, y, z, w) tuple. Hand-rolled (not tf2_geometry_msgs.do_transform_pose)
+    to avoid Pose-vs-PoseStamped API drift across ROS2 distros, matching
+    ik_solver_cli.py's _transform_pose."""
+    tt = transform.transform.translation
+    tq = (transform.transform.rotation.x, transform.transform.rotation.y,
+          transform.transform.rotation.z, transform.transform.rotation.w)
+    R = _quat_to_rotmat(tq)
+    px, py, pz = pos
+    out_pos = (
+        tt.x + R[0][0] * px + R[0][1] * py + R[0][2] * pz,
+        tt.y + R[1][0] * px + R[1][1] * py + R[1][2] * pz,
+        tt.z + R[2][0] * px + R[2][1] * py + R[2][2] * pz,
+    )
+    out_quat = _quat_mul(tq, quat)
+    return out_pos, out_quat
+
+
+def _limit_profile_matches_arm(arm_token, idx):
+    """Does a /teleop/limit_profile arm token address Obs arm index idx
+    (0=right, 1=left)? Mirrors joy_hand.cpp's own matching: the bare "l"/"r"
+    token the CLI sends, or a "_l"/"_r" suffix form like ee_lock messages."""
+    if idx == 1:
+        return arm_token == "l" or "_l" in arm_token
+    return arm_token == "r" or "_r" in arm_token
+
+
+def _compute_limit_diff(marker_pose, bounds):
+    """(value - lo, hi - value) per axis, interleaved -- bounds is the raw
+    12-value "setg" wire order (x_lo, x_hi, y_lo, y_hi, ..., yaw_lo, yaw_hi),
+    already the same interleaving this function returns, so no reordering."""
+    diff = []
+    for i in range(6):
+        v = marker_pose[i]
+        lo, hi = bounds[2 * i], bounds[2 * i + 1]
+        diff.append(v - lo)
+        diff.append(hi - v)
+    return tuple(diff)
 
 
 def _matrix_from_transform(msg):
@@ -326,6 +427,20 @@ class GatewayNode(Node):
         # this is the last value actually relayed, not a per-tick snapshot.
         self._last_record = 0
 
+        # Obs marker-frame block (see protocol.py docstring / _MARKER_FRAME
+        # above). _global_profile[idx] is None (no active global limit
+        # profile for that arm -> NO_LIMIT_DIFF) or a 12-tuple in the exact
+        # "setg" wire order (x_lo, x_hi, y_lo, y_hi, ...). _last_marker_pose /
+        # _last_base_marker hold the newest resolved (x,y,z,roll,pitch,yaw)
+        # so a transient TF miss (marker briefly out of view) repeats the
+        # last known values instead of zeroing them out -- same "hold last,
+        # fail open" idiom as achieved/cam_tf/joint_state elsewhere in this
+        # file, and consistent with the mapper's own clamp, which also does
+        # not react (does not clamp) while the marker is out of view.
+        self._global_profile = [None, None]       # index 0=right, 1=left
+        self._last_marker_pose = [(0.0,) * 6, (0.0,) * 6]
+        self._last_base_marker = (0.0,) * 6
+
         # goal_source mode: _goal_source_mode is the solver's ACTUAL current
         # mode (GOAL_SOURCE_* int), updated by _on_goal_source_state (ROS
         # executor thread) and read every _tick for the Priv frame -- ground
@@ -374,6 +489,16 @@ class GatewayNode(Node):
         self.create_subscription(
             String, _GOAL_SOURCE_STATE_TOPIC, self._on_goal_source_state, 10
         )
+        self.create_subscription(
+            String, _LIMIT_PROFILE_TOPIC, self._on_limit_profile, 10
+        )
+        # TF buffer/listener for the Obs marker-frame block. Standard
+        # rclpy.spin(node) below (unlike ik_solver_cli.py's manual
+        # spin_once loop) processes /tf, /tf_static subscriptions on every
+        # executor iteration, so a plain non-blocking lookup_transform() in
+        # _tick is safe here -- no nested-spin hazard to work around.
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self._goal_source_pub = self.create_publisher(String, _GOAL_SOURCE_TOPIC, 10)
         self._quest_pubs = {
             i: self.create_publisher(PoseStamped, topic, 10)
@@ -477,6 +602,52 @@ class GatewayNode(Node):
         with self._lock:
             self._goal_source_mode = mode
 
+    def _on_limit_profile(self, msg):
+        """Track the GLOBAL (marker-frame) limit profile per arm for the Obs
+        diff block. Mirrors joy_hand.cpp's own "/teleop/limit_profile"
+        parsing (same wire format, same arm-token matching) but only cares
+        about "setg"/"clearg" -- the local "set"/"clear" profile is in "map"
+        frame, not marker_frame, so it isn't part of this block."""
+        parts = msg.data.split()
+        if not parts:
+            return
+        action = parts[0]
+        if action not in ("setg", "clearg"):
+            return
+        if len(parts) < 2:
+            return
+        arm_token = parts[1]
+        for idx in (0, 1):
+            if not _limit_profile_matches_arm(arm_token, idx):
+                continue
+            if action == "clearg":
+                with self._lock:
+                    self._global_profile[idx] = None
+                return
+            # setg <arm> <frame> <12 bounds>
+            if len(parts) != 15:
+                self.get_logger().warn(
+                    f"dropped malformed setg limit_profile message: {msg.data!r}")
+                return
+            frame = parts[2]
+            try:
+                bounds = tuple(float(v) for v in parts[3:15])
+            except ValueError:
+                self.get_logger().warn(
+                    f"dropped setg limit_profile with non-numeric bounds: {msg.data!r}")
+                return
+            if frame != _MARKER_FRAME:
+                self.get_logger().warn(
+                    f"setg limit_profile frame '{frame}' != expected "
+                    f"'{_MARKER_FRAME}' -- treating arm {idx} as unconstrained "
+                    f"for the Obs diff block")
+                with self._lock:
+                    self._global_profile[idx] = None
+                return
+            with self._lock:
+                self._global_profile[idx] = bounds
+            return
+
     def _on_left_ctrl(self, msg):
         # Record is a discrete event (unlike Obs/Priv): relay only on change,
         # from this callback rather than the fixed-cadence _tick.
@@ -503,7 +674,25 @@ class GatewayNode(Node):
             goal_source_mode = self._goal_source_mode
             pending_mode = self._pending_mode
             self._pending_mode = None
+            global_profile = list(self._global_profile)
         now = time.monotonic()
+
+        # Marker-frame TF: one non-blocking lookup per tick, shared by both
+        # arms AND by base_marker (see _EE_GOAL_FRAME above for why the
+        # source is "base_link", not "map"). None (marker out of view, or
+        # not broadcast) is handled by holding the last resolved values --
+        # see _last_marker_pose / _last_base_marker.
+        try:
+            marker_tf = self.tf_buffer.lookup_transform(
+                _MARKER_FRAME, _EE_GOAL_FRAME, rclpy.time.Time())
+        except tf2_ros.TransformException:
+            marker_tf = None
+        if marker_tf is not None:
+            bt = marker_tf.transform.translation
+            bq = marker_tf.transform.rotation
+            brx, bry, brz = proto.quat_to_rpy(bq.w, bq.x, bq.y, bq.z)
+            self._last_base_marker = (bt.x, bt.y, bt.z, brx, bry, brz)
+        base_marker = self._last_base_marker
 
         # SetMode in: a SetMode frame was decoded on the ZMQ recv thread
         # (_pending_mode staged it); this is the executor thread, so it's
@@ -523,6 +712,8 @@ class GatewayNode(Node):
                 and joint_state is not None):
             ee = []
             grip = [0.0, 0.0]
+            marker_pose = list(self._last_marker_pose)
+            limit_diff = [(proto.NO_LIMIT_DIFF,) * 12, (proto.NO_LIMIT_DIFF,) * 12]
             pos = dict(zip(joint_state.name, joint_state.position))
             for i, msg in enumerate(achieved):
                 p = msg.pose
@@ -531,8 +722,24 @@ class GatewayNode(Node):
                 )
                 ee.append((p.position.x, p.position.y, p.position.z, rx, ry, rz))
                 grip[i] = _normalize_grip(pos.get(_GRIP_JOINT[i]), i)
+                if marker_tf is not None:
+                    out_pos, out_quat = _transform_pos_quat(
+                        marker_tf, (p.position.x, p.position.y, p.position.z),
+                        (p.orientation.x, p.orientation.y, p.orientation.z,
+                         p.orientation.w))
+                    mrx, mry, mrz = proto.quat_to_rpy(
+                        out_quat[3], out_quat[0], out_quat[1], out_quat[2])
+                    marker_pose[i] = out_pos + (mrx, mry, mrz)
+                bounds = global_profile[i]
+                if bounds is not None:
+                    limit_diff[i] = _compute_limit_diff(marker_pose[i], bounds)
+            if marker_tf is not None:
+                self._last_marker_pose = list(marker_pose)
             if all(math.isfinite(v) for arm in ee for v in arm):
-                obs = proto.Obs(tuple(ee), gripper=(grip[0], grip[1]))
+                obs = proto.Obs(tuple(ee), gripper=(grip[0], grip[1]),
+                                 base_marker=base_marker,
+                                 ee_marker=tuple(marker_pose),
+                                 limit_diff=tuple(limit_diff))
                 (obs.joint_pos, obs.joint_vel,
                  obs.joint_effort) = _reorder_joint_block(joint_state)
                 self._pub.send(proto.encode_obs(obs))

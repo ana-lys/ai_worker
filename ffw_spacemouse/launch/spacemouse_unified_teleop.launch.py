@@ -317,6 +317,27 @@ def launch_setup(context):
     goal_source = LaunchConfiguration('goal_source').perform(context)
     no_finger = LaunchConfiguration('no_finger').perform(context).lower() in ('true', '1', 'yes')
     collision_scale = float(LaunchConfiguration('collision_scale').perform(context))
+    right_wall = LaunchConfiguration('right_wall').perform(context).lower() in ('true', '1', 'yes')
+    if right_wall and no_finger:
+        raise RuntimeError('right_wall:=true has no no_finger variant; drop no_finger.')
+    # right_wall / no_finger only exist as bg2 variants, so they override
+    # robot_model; otherwise robot_model picks the scene (smtm = SG2 SMTM).
+    if right_wall:
+        ik_scene = 'scene_inverse_kinematic_right_wall.xml'
+    elif no_finger:
+        ik_scene = 'scene_inverse_kinematic_no_finger.xml'
+    elif robot_model == 'smtm':
+        ik_scene = 'scene_inverse_kinematic_smtm.xml'
+    elif robot_model == 'bg2':
+        ik_scene = 'scene_inverse_kinematic.xml'
+    else:
+        raise RuntimeError(f"robot_model must be smtm or bg2, got '{robot_model}'")
+    ik_scene_override = LaunchConfiguration('ik_scene').perform(context).strip()
+    if ik_scene_override:
+        if right_wall or no_finger:
+            raise RuntimeError('ik_scene:= cannot be combined with right_wall/no_finger.')
+        ik_scene = ik_scene_override
+    print(f'[spacemouse_unified_teleop] IK scene: {ik_scene}')
     nodes.append(
         Node(
             package='ffw_collision_checker',
@@ -328,8 +349,7 @@ def launch_setup(context):
                 'robot_model': robot_model,
                 'quest_debug_solver': quest_debug_solver,
                 'goal_source': goal_source,
-                'ik_scene': ('scene_inverse_kinematic_no_finger.xml' if no_finger
-                             else 'scene_inverse_kinematic.xml'),
+                'ik_scene': ik_scene,
                 'collision_scale': collision_scale,
                 # teleop_core applies the BASE-mode lift itself (D7)
                 'joy_lift': not use_teleop_core,
@@ -421,8 +441,9 @@ def generate_launch_description():
             'hardware_mode', default_value='true',
             description='If true, enables base teleop, mode switching, and hardware/Gazebo sync.'),
         DeclareLaunchArgument(
-            'robot_model', default_value='bg2',
-            description='Robot model variant: bg2 (RH-P12-RN-A grippers) or smtm (XM430 right gripper).'),
+            'robot_model', default_value='smtm',
+            description='IK model: smtm (SG2 SMTM, scene_inverse_kinematic_smtm.xml, default) or '
+                        'bg2 (RH-P12-RN-A grippers, scene_inverse_kinematic.xml).'),
         DeclareLaunchArgument(
             'use_teleop_core', default_value='false',
             description='Route arm goals, /cmd_vel, lift and head through teleop_core '
@@ -442,6 +463,16 @@ def generate_launch_description():
             'no_finger', default_value='false',
             description='IK solver + its viewer use the model without the 8 RH-P12-RN-A finger '
                         'bodies (scene_inverse_kinematic_no_finger.xml); every margin unchanged.'),
+        DeclareLaunchArgument(
+            'right_wall', default_value='false',
+            description='IK solver uses scene_inverse_kinematic_right_wall.xml: a static '
+                        'wall at y = -0.55 m the arms are kept d_safe off, with a virtual '
+                        'wall-force arrow in the viewer (param wall_force_k, N/m).'),
+        DeclareLaunchArgument(
+            'ik_scene', default_value='',
+            description='Explicit IK scene file in ffw_collision_checker/3rd_party/robotis_ffw, e.g. '
+                        'scene_inverse_kinematic_right_wall.xml. Empty = pick from '
+                        'right_wall/no_finger/robot_model (default smtm scene).'),
         DeclareLaunchArgument(
             'goal_source', default_value='ee',
             description="IK solver teleop goal source: 'ee' (spacemouse/quest, default) or 'rail' "

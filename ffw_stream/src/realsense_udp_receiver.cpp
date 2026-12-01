@@ -58,6 +58,12 @@ public:
     // D435 head stream on base_port+100: its own codec (streamer --d435-codec,
     // default mjpeg), independent of the D405s' rs_codec.
     this->declare_parameter<std::string>("d435_codec", "mjpeg");
+    // Side focus: show only the two D405s, magnified, as one horizontal row
+    // [left depth | left RGB | right RGB | right depth] (head feed hidden),
+    // scaled to fit side_focus_max_width x side_focus_max_height. 'f' toggles.
+    this->declare_parameter<bool>("side_focus", false);
+    this->declare_parameter<int>("side_focus_max_width", 1900);
+    this->declare_parameter<int>("side_focus_max_height", 1000);
 
     int base_port = this->get_parameter("base_port").as_int();
     num_cameras_ = this->get_parameter("num_cameras").as_int();
@@ -85,6 +91,9 @@ public:
                   curve.params().min_m, curve.params().max_m, curve.params().knee_frac * 100.0,
                   curve.params().knee_m, curve.lambda() * 1000.0);
     }
+    side_focus_ = this->get_parameter("side_focus").as_bool();
+    side_focus_max_width_ = this->get_parameter("side_focus_max_width").as_int();
+    side_focus_max_height_ = this->get_parameter("side_focus_max_height").as_int();
 
     RCLCPP_INFO(this->get_logger(), "Starting Multi-Camera UDP Receiver (base_port=%d, num_cameras=%d)", base_port, num_cameras_);
 
@@ -871,6 +880,7 @@ private:
 
     while (running_ && rclcpp::ok()) {
       std::vector<cv::Mat> camera_grids;
+      std::vector<cv::Mat> cam_rgb(num_cameras_), cam_depth(num_cameras_);
 
       for (int i = 0; i < num_cameras_; ++i) {
         cv::Mat depth, ir;
@@ -935,6 +945,9 @@ private:
         cv::putText(depth, "Cam " + std::to_string(i) + " Depth", cv::Point(10, 30), cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(255, 255, 255), 2);
         cv::putText(ir, "Cam " + std::to_string(i) + " " + second_label, cv::Point(10, 30), cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(255, 255, 255), 2);
 
+        cam_rgb[i] = ir;
+        cam_depth[i] = depth;
+
         cv::Mat cam_grid;
         cv::vconcat(ir, depth, cam_grid);
         camera_grids.push_back(cam_grid);
@@ -959,7 +972,27 @@ private:
       }
 
       cv::Mat dashboard;
-      if (!camera_grids.empty()) {
+      if (side_focus_ && num_cameras_ >= 2) {
+        // Cam0 = left, Cam1 = right: depths on the outside, RGBs in the middle.
+        // Depth tiles are dropped when the sender has depth disabled.
+        std::vector<cv::Mat> tiles;
+        if (!dual_rgb_no_depth_) tiles.push_back(cam_depth[0]);
+        tiles.push_back(cam_rgb[0]);
+        tiles.push_back(cam_rgb[1]);
+        if (!dual_rgb_no_depth_) tiles.push_back(cam_depth[1]);
+        // Tiles can differ in size before both cameras are live: match heights.
+        for (auto &t : tiles) {
+          if (t.rows != tiles[0].rows) {
+            cv::resize(t, t, cv::Size(std::round((double)t.cols * tiles[0].rows / t.rows), tiles[0].rows));
+          }
+        }
+        cv::Mat row;
+        cv::hconcat(tiles, row);
+        double scale = std::min((double)side_focus_max_width_ / row.cols,
+                                (double)side_focus_max_height_ / row.rows);
+        cv::resize(row, dashboard, cv::Size(), scale, scale,
+                   scale > 1.0 ? cv::INTER_LINEAR : cv::INTER_AREA);
+      } else if (!camera_grids.empty()) {
         cv::Mat final_grid = camera_grids[0];
         for (size_t i = 1; i < camera_grids.size(); ++i) {
           cv::hconcat(final_grid, camera_grids[i], final_grid);
@@ -1005,6 +1038,9 @@ private:
       int key = cv::waitKey(15);
       if (key == 27 || key == 'q') {
         rclcpp::shutdown();
+      } else if (key == 'f') {
+        side_focus_ = !side_focus_;
+        RCLCPP_INFO(this->get_logger(), "[GUI] side_focus %s", side_focus_ ? "ON" : "OFF");
       }
     }
   }
@@ -1016,6 +1052,9 @@ private:
   std::string oakd_codec_;
   std::string rs_codec_;
   std::string d435_codec_;
+  bool side_focus_ = false;
+  int side_focus_max_width_ = 1900;
+  int side_focus_max_height_ = 1000;
 
   std::vector<rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr> pub_depth_;
   std::vector<rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr> pub_depth_m_;
@@ -1041,7 +1080,22 @@ private:
   std::atomic<bool> running_{true};
 };
 
+// Qt5 (OpenCV highgui) names the X11 platform plugin "xcb"; "x11" (exported in
+// ~/.bashrc for Chrome) makes Qt abort. Also fall back to xcb when "wayland" is
+// requested but there is no Wayland session. Must run before the first window.
+static void fixQtPlatformEnv() {
+  const char *qpa = std::getenv("QT_QPA_PLATFORM");
+  if (!qpa) return;
+  const char *wl = std::getenv("WAYLAND_DISPLAY");
+  bool no_wayland = !wl || !*wl;
+  if (std::strcmp(qpa, "x11") == 0 ||
+      (std::strncmp(qpa, "wayland", 7) == 0 && no_wayland && std::getenv("DISPLAY"))) {
+    setenv("QT_QPA_PLATFORM", "xcb", 1);
+  }
+}
+
 int main(int argc, char **argv) {
+  fixQtPlatformEnv();
   rclcpp::init(argc, argv);
   auto node = std::make_shared<RealsenseUDPReceiver>();
   rclcpp::spin(node);

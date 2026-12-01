@@ -54,24 +54,49 @@ def test_obs_joints_lead_ee_block_at_tail():
 
 def test_obs_default_blocks_zero():
     # A fresh Obs is all zeros in the joint block and open grippers -- the
-    # same defaults drain_ee consumers already saw in EEState.
+    # same defaults drain_ee consumers already saw in EEState. The
+    # marker-frame block defaults to zero pose / NO_LIMIT_DIFF (unconstrained),
+    # not zero diff -- zero diff would misread as "sitting on the boundary".
     back, _ = proto.decode_obs(proto.encode_obs(proto.Obs(), ts=1.0))
     assert back.ee[0] == pytest.approx((0.0,) * 6)
     assert back.gripper == pytest.approx((0.0, 0.0))
     assert back.joint_pos == [0.0] * proto.N_JOINT_STATE
     assert back.joint_vel == [0.0] * proto.N_JOINT_STATE
     assert back.joint_effort == [0.0] * proto.N_JOINT_STATE
+    assert back.base_marker == pytest.approx((0.0,) * 6)
+    assert back.ee_marker[0] == pytest.approx((0.0,) * 6)
+    assert back.ee_marker[1] == pytest.approx((0.0,) * 6)
+    assert back.limit_diff[0] == pytest.approx((proto.NO_LIMIT_DIFF,) * 12)
+    assert back.limit_diff[1] == pytest.approx((proto.NO_LIMIT_DIFF,) * 12)
+
+
+def test_obs_marker_block_round_trip():
+    # Marker-frame block: shared base_marker (6), then arm-contiguous
+    # ee_marker (6) + limit_diff (12) interleaved per axis (x_lo, x_hi,
+    # y_lo, y_hi, ...) -- see protocol.py's module docstring.
+    obs = proto.Obs()
+    obs.base_marker = (0.5, -0.5, 1.0, 0.05, -0.05, 0.1)
+    obs.ee_marker = ((0.1, 0.2, 0.3, 0.01, 0.02, 0.03),
+                      (-0.1, -0.2, -0.3, -0.01, -0.02, -0.03))
+    obs.limit_diff = (tuple(float(i) for i in range(12)),
+                       tuple(float(-i) for i in range(12)))
+    back, _ = proto.decode_obs(proto.encode_obs(obs, ts=1.0))
+    assert back.base_marker == pytest.approx(obs.base_marker)
+    assert back.ee_marker[0] == pytest.approx(obs.ee_marker[0])
+    assert back.ee_marker[1] == pytest.approx(obs.ee_marker[1])
+    assert back.limit_diff[0] == pytest.approx(obs.limit_diff[0])
+    assert back.limit_diff[1] == pytest.approx(obs.limit_diff[1])
 
 
 def test_obs_wire_size():
-    assert len(proto.encode_obs(proto.Obs(), ts=1.0)) == 724
+    assert len(proto.encode_obs(proto.Obs(), ts=1.0)) == 1060
 
 
 def test_obs_bad_length_rejected():
     with pytest.raises(ValueError):
-        proto.decode_obs(b"\x00" * 723)   # 12 + 712 is 724
+        proto.decode_obs(b"\x00" * 1059)   # 12 + 1048 is 1060
     with pytest.raises(ValueError):
-        proto.decode_obs(b"\x00" * 725)
+        proto.decode_obs(b"\x00" * 1061)
 
 
 def test_priv_round_trip():
@@ -137,11 +162,11 @@ def test_control_default_gripper_open():
 def test_wire_sizes():
     assert proto._HEADER.size == 12                      # int32 type + float64 ts
     assert proto._CTRL_STRUCT.size == 14 * 8             # two 6-DOF poses + 2 grippers
-    assert proto._OBS_STRUCT.size == (14 + 3 * proto.N_JOINT_STATE) * 8
+    assert proto._OBS_STRUCT.size == (14 + 3 * proto.N_JOINT_STATE + 42) * 8
     assert proto._PRIV_STRUCT.size == (16 + 12) * 8 + 4   # 28 doubles + mode int32
     assert proto._OVERRIDE_STRUCT.size == proto.N_JOINT_STATE * 8  # 25 doubles
     assert proto._SET_MODE_STRUCT.size == 4               # 1 int32
-    assert proto._FRAME_SIZES[proto.MSG_OBS] == 12 + 712  # 724 B
+    assert proto._FRAME_SIZES[proto.MSG_OBS] == 12 + 1048  # 1060 B
     assert proto._FRAME_SIZES[proto.MSG_CONTROL_CMD] == 12 + 112  # 124 B
     assert proto._FRAME_SIZES[proto.MSG_PRIV] == 12 + 228  # 240 B
     assert proto._FRAME_SIZES[proto.MSG_OVERRIDE] == 12 + 200  # 212 B

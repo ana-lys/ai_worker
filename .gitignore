@@ -554,3 +554,13 @@ ffw_mapping/*_dataset/
 
 # Abandoned joint-centering A/B experiment backup (untracked, kept local only)
 centering_backup/
+
+# Local run outputs (archived to /media/lys/8tb/robotis_archive, never committed)
+MUJOCO_LOG.TXT
+ffw_collision_checker/scripts/recordings/
+ffw_collision_checker/scripts/recordings_processed/
+ffw_collision_checker/scripts/recording_*.csv
+ffw_collision_checker/scripts/recording_*_segments/
+ffw_collision_checker/scripts/*_traces/
+ffw_collision_checker/scripts/fit_contact_out/
+ffw_spacemouse/data/

@@ -1,0 +1,9 @@
+# right gripper RPY [deg] in the level marker frame (ee_orient_align.py --save)
+button5:
+  rpy_deg:
+  - -9.93
+  - 5.382
+  - -15.046
+  samples: 131
+  saved: '2026-10-14 12:42:30'
+  spread_deg: 0.006

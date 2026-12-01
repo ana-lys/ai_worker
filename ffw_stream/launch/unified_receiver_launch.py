@@ -2,6 +2,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 def generate_launch_description():
     return LaunchDescription([
@@ -33,6 +34,14 @@ def generate_launch_description():
                                           'at all. Default false -- matches sg2/sg2_smtm, which run both '
                                           'D405s (RGB+depth, 15Hz). Set true if receiving from a sender '
                                           'that has the left D405 disabled.'),
+        DeclareLaunchArgument('side_focus', default_value='false',
+                              description='Show only the left/right D405s, magnified, in one row: '
+                                          'left depth | left RGB | right RGB | right depth (head '
+                                          'feed hidden). Press f in the window to toggle.'),
+        DeclareLaunchArgument('side_focus_max_width', default_value='1900',
+                              description='side_focus row is scaled to fit this width (px)'),
+        DeclareLaunchArgument('side_focus_max_height', default_value='1000',
+                              description='side_focus row is scaled to fit this height (px)'),
         # Unified receiver: auto-opens the known ports and displays whatever streams are present.
         Node(
             package='ffw_stream',
@@ -49,6 +58,9 @@ def generate_launch_description():
                 'oakd_720p_video_port': LaunchConfiguration('oakd_720p_video_port'),
                 'dual_rgb_no_depth': LaunchConfiguration('dual_rgb_no_depth'),
                 'disable_left_d405': LaunchConfiguration('disable_left_d405'),
+                'side_focus': ParameterValue(LaunchConfiguration('side_focus'), value_type=bool),
+                'side_focus_max_width': ParameterValue(LaunchConfiguration('side_focus_max_width'), value_type=int),
+                'side_focus_max_height': ParameterValue(LaunchConfiguration('side_focus_max_height'), value_type=int),
             }],
             output='screen'
         )
