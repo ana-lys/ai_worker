@@ -12,6 +12,7 @@
 //
 
 #include "ffw_ik_solver.h"
+#include "teleop_solver_config.hpp"
 
 #include <Eigen/Dense>
 #include <GLFW/glfw3.h>
@@ -732,7 +733,7 @@ int main(int argc, char **argv) {
   std::string scene = "scene_inverse_kinematic.xml";
   long seed = -1;                              // --seed=N: reproducible motions
   std::string csv_out = "benchmark_results.csv";  // --out=<csv>
-  std::string fold_mode = "legacy";            // --fold=legacy|legacy_proj|barrier|new
+  std::string fold_mode = "legacy";            // --fold=legacy|legacy_proj|barrier|new|teleop
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--benchmark")
@@ -799,8 +800,9 @@ int main(int argc, char **argv) {
   col_cfg.cbf_alpha = 1.0;
   col_cfg.weight_scale = 0.025;
   col_cfg.epsilon = 1e-1;
-  // --fold=new: the 2026-12-01 teleop fold settings (exponential barrier,
-  // EE-null-space projection, smooth leak) instead of the linear 0.025 pull.
+  // --fold=new: the FIRST 2026-12-01 fold settings (barrier at 0.20, EE-null-
+  // space projection, smooth leak; since replaced). --fold=teleop: whatever
+  // teleop_solver_config.hpp holds now. Default (legacy): linear 0.025 pull.
   if (fold_mode == "new" || fold_mode == "barrier") {
     // "barrier" = same fold barrier without the null-space projection
     solver_cfg.project_secondary = (fold_mode == "new");
@@ -809,11 +811,20 @@ int main(int argc, char **argv) {
     col_cfg.arm_fold_barrier_scale = 0.02;
     col_cfg.arm_fold_leak_dist = 0.24;
     col_cfg.arm_fold_leak_scale = 0.01;
+  } else if (fold_mode == "teleop") {
+    // the fold settings the live teleop uses now (teleop_solver_config.hpp)
+    const ffw_ik::CollisionCostConfig tc = ffw_ik::teleopCollisionConfig();
+    solver_cfg.project_secondary = ffw_ik::teleopSolverConfig().project_secondary;
+    col_cfg.arm_dist_weight = tc.arm_dist_weight;
+    col_cfg.arm_fold_barrier_dist = tc.arm_fold_barrier_dist;
+    col_cfg.arm_fold_barrier_scale = tc.arm_fold_barrier_scale;
+    col_cfg.arm_fold_leak_dist = tc.arm_fold_leak_dist;
+    col_cfg.arm_fold_leak_scale = tc.arm_fold_leak_scale;
   } else if (fold_mode == "legacy_proj") {
     // the linear 0.025 fold, but projected into the EE null space
     solver_cfg.project_secondary = true;
   } else if (fold_mode != "legacy") {
-    std::cerr << "[test] --fold must be legacy, legacy_proj, barrier or new\n";
+    std::cerr << "[test] --fold must be legacy, legacy_proj, barrier, new or teleop\n";
     return 1;
   }
   std::cout << "[test] fold config: " << fold_mode << "\n";

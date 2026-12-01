@@ -8,7 +8,8 @@
 #   2. load       - every robotis_ffw scene loads, steps 500x, no NaN
 #   3. unit       - ffw_ik_solver_test --unit-tests on the SMTM IK scene
 #   4. replay     - recorded teleop session through ffw_ik_replay
-#   5. benchmark  - seeded IK benchmark (same motions for every version)
+#   5. benchmark  - seeded IK benchmark with the live teleop fold settings
+#                   (same motions for every version)
 # compare.py then diffs every version against the pinned baseline.
 #
 # Usage:  test/mujoco_upgrade/run.sh [-n NUM_MOTIONS] [-w WORKDIR] VERSION...
@@ -97,7 +98,7 @@ for V in "${VERSIONS[@]}"; do
   echo "replay_rc=$? replay_s=$(echo "$(date +%s.%N) - ${T0}" | bc)" | tr ' ' '\n' >> "${W}/status"
 
   # 6. seeded benchmark
-  (cd "${W}" && timeout 3600 "${BIN}/ffw_ik_solver_test" --benchmark --num-tests=${NUM} --seed=1 \
+  (cd "${W}" && timeout 3600 "${BIN}/ffw_ik_solver_test" --benchmark --num-tests=${NUM} --seed=1 --fold=teleop \
       --scene=${SCENE} --out="${W}/bench.csv") > "${W}/bench.log" 2>&1
   echo "bench_rc=$?" >> "${W}/status"
   set -e
