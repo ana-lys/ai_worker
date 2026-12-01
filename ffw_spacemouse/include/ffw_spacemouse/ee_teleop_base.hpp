@@ -43,6 +43,15 @@ public:
     // Left-quest-trigger precision override (right arm only): continuous
     // scale from 1.0 (trigger released) down to this floor (trigger fully held).
     this->declare_parameter("quest_precision_min_scale", 0.2);
+    // Goal wind-up guard: the goal may lead the solver's achieved pose by at
+    // most this much (map frame). Without it, pushing into a wall (collision,
+    // joint limit, reach) keeps integrating the goal far past where the arm
+    // can go -- 375 mm / 61 deg seen live 2026-12-01 -- and the solver fights
+    // that unreachable target indefinitely (arm oscillation). Must stay well
+    // above the solver's clip leash (1 cm / 0.1 rad) so normal tracking never
+    // touches it. 0 disables.
+    this->declare_parameter("max_goal_lead_m", 0.05);
+    this->declare_parameter("max_goal_lead_rad", 0.35);
 
     // Axes mapping for SpaceMouse
     this->declare_parameter("reference_frame", "global"); // "global" or "local"
@@ -814,6 +823,9 @@ private:
     q_new.normalize();
     ee_goal_.linear() = q_new.toRotationMatrix();
 
+    // Wind-up guard first, so EE locks and limit profiles keep the last word.
+    apply_goal_lead_limit(T_base_native);
+
     // Apply EE orientation locks + manual limit profile after integrating delta
     {
       std::lock_guard<std::mutex> lock(ee_lock_mutex_);
@@ -823,6 +835,46 @@ private:
     }
 
     publish_pose(T_base_native);
+  }
+
+  // Keep ee_goal_ within max_goal_lead_m / max_goal_lead_rad of the solver's
+  // achieved pose (both compared in the map frame). Moves the goal only when
+  // it has run ahead of the arm, and only back onto that boundary, so the
+  // published per-tick delta stays small and the solver keeps following it
+  // as a command (no re-base jump).
+  void apply_goal_lead_limit(const Eigen::Isometry3d &T_base_native)
+  {
+    if (!achieved_pose_valid_) return;
+    const double max_d = this->get_parameter("max_goal_lead_m").as_double();
+    const double max_a = this->get_parameter("max_goal_lead_rad").as_double();
+    Eigen::Isometry3d goal = T_base_native * ee_goal_;
+    bool changed = false;
+    if (max_d > 0.0) {
+      const Eigen::Vector3d lead = goal.translation() - achieved_pose_map_.translation();
+      if (lead.norm() > max_d) {
+        goal.translation() = achieved_pose_map_.translation() + lead * (max_d / lead.norm());
+        changed = true;
+      }
+    }
+    if (max_a > 0.0) {
+      const Eigen::AngleAxisd lead(goal.linear() * achieved_pose_map_.linear().transpose());
+      if (std::abs(lead.angle()) > max_a) {
+        goal.linear() = Eigen::AngleAxisd(lead.angle() > 0 ? max_a : -max_a, lead.axis())
+                            .toRotationMatrix() * achieved_pose_map_.linear();
+        changed = true;
+      }
+    }
+    if (!changed) {
+      goal_lead_limited_ = false;
+      return;
+    }
+    ee_goal_ = T_base_native.inverse() * goal;
+    if (!goal_lead_limited_) {
+      RCLCPP_INFO(this->get_logger(),
+        "Goal ran ahead of the arm (%s) - holding it at %.0f mm / %.0f deg lead",
+        target_arm_.c_str(), 1000.0 * max_d, max_a * 180.0 / M_PI);
+    }
+    goal_lead_limited_ = true;
   }
 
   void publish_pose(const Eigen::Isometry3d &T_base_native)
@@ -923,6 +975,7 @@ private:
   // ── World-frame re-base state (quest_teleop_plan §11, Task 1) ──
   Eigen::Isometry3d achieved_pose_map_ {Eigen::Isometry3d::Identity()};
   bool achieved_pose_valid_ {false};
+  bool goal_lead_limited_ {false};      // log once per wind-up episode
   // Solver's held target (map frame), for the external-hold release re-base.
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr target_pose_sub_;
   Eigen::Isometry3d target_pose_map_ {Eigen::Isometry3d::Identity()};
