@@ -1,0 +1,26 @@
+{
+ "_about": "XM540 front + rear horn rings (rotate with gripper_r_joint1), cut from the FreeCAD servo solid (Assembly.FCStd, r<=13.15 mm around the hinge axis, |y| beyond the case faces). Exact B-rep values, link7 frame, SI units per unit density: volume m3, com m, inertia_per_density kg*m2/(kg/m3) about com.",
+ "volume_m3": 3.540361777203186e-06,
+ "com_m": [
+  0.005496875295561432,
+  0.0021260114965979573,
+  -0.13279941063649506
+ ],
+ "inertia_per_density": [
+  [
+   1.960223612933048e-09,
+   -1.3342153812611242e-12,
+   -1.1742814089839936e-14
+  ],
+  [
+   -1.3342153812611242e-12,
+   2.971646899866707e-10,
+   2.0460505129496155e-12
+  ],
+  [
+   -1.1742814089839936e-14,
+   2.0460505129496155e-12,
+   1.961288246670255e-09
+  ]
+ ]
+}

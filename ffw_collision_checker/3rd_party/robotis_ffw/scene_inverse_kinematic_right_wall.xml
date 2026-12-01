@@ -1,0 +1,13 @@
+<mujoco model="ffw scene alx6186 right wall">
+  <!-- scene_inverse_kinematic.xml + a static wall on the robot's right (-y).
+       Sim-only test scene for the SpaceMouse teleop (launch arg right_wall:=true).
+       The wall collides with the arm/gripper groups only (conaffinity = 2|4|8|16|32|64),
+       never the torso/head/floor (contype 1), so the IK solver keeps the arms d_safe off it. -->
+  <include file="scene_inverse_kinematic.xml"/>
+
+  <worldbody>
+    <!-- Inner face at y = -0.55 m; 2.4 m long (x -0.7..1.7), 2 m tall, 5 cm thick. -->
+    <geom name="right_wall" type="box" pos="0.5 -0.575 1.0" size="1.2 0.025 1.0"
+      rgba="1 0 0 0.1" contype="0" conaffinity="126"/>
+  </worldbody>
+</mujoco>

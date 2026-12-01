@@ -1,0 +1,231 @@
+{
+ "_about": "Right-wrist collision shapes of ffw_bg2_smtm.xml, in the arm_r_link7 frame (the top jaw's body frame is the same at jaw angle 0). mm and degrees. Boxes: centre, half sizes, tilt about link7 y. Capsules: end points a, b and radius (the editor also offers centre / length / tilt). Edited with smtm_collision_editor.py, read by generate_smtm.py.",
+ "shapes": {
+  "r_grip_motor": {
+   "body": "link7",
+   "type": "capsule",
+   "a": [
+    5.98,
+    -2.67,
+    -123.3
+   ],
+   "b": [
+    5.98,
+    -2.7,
+    -111.0
+   ],
+   "r": 31.4
+  },
+  "r_grip_bot_cap1": {
+   "body": "link7",
+   "type": "capsule",
+   "a": [
+    4.8,
+    -15.5,
+    -144.2
+   ],
+   "b": [
+    10.8,
+    -16.1,
+    -160.5
+   ],
+   "r": 9.19
+  },
+  "r_grip_bot_cap2": {
+   "body": "link7",
+   "type": "capsule",
+   "a": [
+    10.8,
+    -16.1,
+    -160.5
+   ],
+   "b": [
+    27.0,
+    -18.0,
+    -164.0
+   ],
+   "r": 5.7
+  },
+  "r_grip_bot_tip": {
+   "body": "link7",
+   "type": "box",
+   "center": [
+    31.0,
+    -3.8,
+    -162.24
+   ],
+   "half": [
+    5.58,
+    18.09,
+    1.75
+   ],
+   "tilt_y": 45.4
+  },
+  "r_wrist_holder": {
+   "body": "link7",
+   "type": "capsule",
+   "a": [
+    67.92,
+    0.0,
+    -41.91
+   ],
+   "b": [
+    126.33,
+    0.0,
+    -113.3
+   ],
+   "r": 34.38
+  },
+  "r_grip_top_flat": {
+   "body": "top",
+   "type": "box",
+   "center": [
+    38.35,
+    0.11,
+    -147.16
+   ],
+   "half": [
+    17.54,
+    25.99,
+    2.805
+   ],
+   "tilt_y": 32.6
+  },
+  "l_tip_r2_box": {
+   "body": "gripper_l_rh_p12_rn_r2",
+   "type": "box",
+   "center": [
+    -0.08,
+    7.022,
+    32.91
+   ],
+   "half": [
+    13.14,
+    10.388,
+    48.79
+   ],
+   "tilt_y": 0.0
+  },
+  "l_tip_l2_box": {
+   "body": "gripper_l_rh_p12_rn_l2",
+   "mirror_of": "l_tip_r2_box"
+  }
+ },
+ "pads": {
+  "r_pad_bot": {
+   "body": "link7",
+   "center": [
+    33.5,
+    -3.8,
+    -159.78
+   ],
+   "half": [
+    5.58,
+    18.09,
+    1.75
+   ],
+   "tilt_y": 45.4,
+   "pin": "-z",
+   "count": [
+    3,
+    3,
+    2
+   ],
+   "young": 20000.0,
+   "poisson": 0.3,
+   "damping": 0.001,
+   "mass": 0.01,
+   "rgba": [
+    0.95,
+    0.95,
+    0.95,
+    1.0
+   ]
+  },
+  "r_pad_top": {
+   "body": "top",
+   "center": [
+    45.1,
+    0.0,
+    -155.2
+   ],
+   "half": [
+    6.6,
+    20.2,
+    2.0
+   ],
+   "tilt_y": 32.6,
+   "pin": "+z",
+   "count": [
+    3,
+    3,
+    2
+   ],
+   "young": 20000.0,
+   "poisson": 0.3,
+   "damping": 0.001,
+   "mass": 0.01,
+   "rgba": [
+    0.95,
+    0.95,
+    0.95,
+    1.0
+   ]
+  },
+  "l_tip_r2_pad": {
+   "body": "gripper_l_rh_p12_rn_r2",
+   "center": [
+    -0.1,
+    -4.379,
+    43.386
+   ],
+   "half": [
+    13.0,
+    1.013,
+    38.461
+   ],
+   "tilt_y": 0.0,
+   "pin": "+y",
+   "count": [
+    3,
+    2,
+    5
+   ],
+   "young": 2000.0,
+   "poisson": 0.3,
+   "damping": 0.001,
+   "mass": 0.005,
+   "rgba": [
+    0.95,
+    0.95,
+    0.95,
+    1.0
+   ]
+  },
+  "l_tip_l2_pad": {
+   "body": "gripper_l_rh_p12_rn_l2",
+   "mirror_of": "l_tip_r2_pad"
+  }
+ },
+ "_about_pads": "Soft pads as MuJoCo flex (flexcomp grid, dim 3, dof trilinear), both visual and collision (masks 64/303 like the gripper). centre / half / tilt_y as for boxes (mm / deg, link7 frame); count = grid vertices per axis; pin = the face glued to the jaw (-z / +z in the pad frame); young [Pa], poisson, damping, mass [kg]. At the model's 2 ms step, tested stable: young <= 2e4 at any mass, 5e4 from 20 g up (smtm_pad_check.py); stiffer needs a smaller timestep.",
+ "jaw": {
+  "open_deg": -32.6,
+  "closed_deg": 9.51,
+  "_about": "gripper_r_joint1 range = joint limit + actuator ctrlrange. open: top jaw flat to the link7 XOY plane (r_grip_top_flat tilt 0); closed: r_pad_top just touches r_pad_bot (smtm_pad_check.py reports the current touch angle)."
+ },
+ "tips": {
+  "l_tip_r2": {
+   "body": "gripper_l_rh_p12_rn_r2",
+   "mesh": "r2",
+   "rot_x": -6.79
+  },
+  "l_tip_l2": {
+   "body": "gripper_l_rh_p12_rn_l2",
+   "mesh": "l2",
+   "mirror_of": "l_tip_r2"
+  }
+ },
+ "_about_tips": "Left soft finger tips (rigid): 'tips' = the tip mesh (visual) rotated rot_x deg about the finger x axis through the finger origin, so its contact face is parallel to the collision box face. Collision = shapes 'l_tip_*_box' + a slim flex layer pads 'l_tip_*_pad' (finger body frames, mm). 'mirror_of' = the other tip turned 180 deg about the finger z axis: centre (-x, -y, z), tilt_y and rot_x negated, pin x/y side flipped.",
+ "pads_as_flex": false,
+ "_about_pads_as_flex": "no longer used: generate_smtm.py always writes BOTH the rigid model (scene_smtm.xml, pads = boxes) and the soft-pad model (scene_smtm_softpad.xml, pads = flex with the settings below)."
+}

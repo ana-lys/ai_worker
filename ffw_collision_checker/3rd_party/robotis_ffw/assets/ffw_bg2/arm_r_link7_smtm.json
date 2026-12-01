@@ -1,0 +1,48 @@
+{
+  "_about": "Right wrist with slanted D405 extender + XM540 gripper (smtm). Meshes are in the arm_r_link7 frame, mm (use scale 0.001). Aligned to arm_r_link7.stl by ICP (2026-11-02, residual median ~0.18 mm). Source: ~/Documents/freecad/link7_slanted_aligned/. 2026-11-27: extender + D405 holder re-posed from FreeCAD ~/Documents/freecad/Assembly.FCStd (extender flipped).",
+  "meshes": {
+    "fixed": "arm_r_link7_smtm.stl",
+    "gripper_top": "arm_r_gripper_top_smtm.stl"
+  },
+  "gripper_top_hinge": {
+    "frame": "arm_r_link7",
+    "pos_m": [
+      0.0060662,
+      -0.0245411,
+      -0.13275
+    ],
+    "axis": [
+      -0.003387,
+      0.999994,
+      -1.5e-05
+    ],
+    "zero": "the angle stored in the mesh (as assembled in FreeCAD)"
+  },
+  "camera_r_link": {
+    "frame": "arm_r_link7",
+    "pos_m": [
+      0.106251,
+      -1.7e-05,
+      -0.107109
+    ],
+    "quat_wxyz": [
+      0.238971,
+      -0.238915,
+      0.665488,
+      0.665536
+    ],
+    "note": "old pose moved by the holder delta (exactly 45.0 deg); assumes the D405 sits in the slanted holder as in the original one; 2026-11-27 extender flipped (wide end on CBASE): moved +(3.852, -0.016, 9.194) mm in link7, rotation unchanged"
+  },
+  "urdf_camera_r_joint_origin": {
+    "xyz": [
+      0.120346,
+      -0.021018,
+      -0.107155
+    ],
+    "rpy": [
+      1.570677,
+      0.689405,
+      3.141465
+    ]
+  }
+}

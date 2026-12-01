@@ -1,0 +1,15 @@
+<mujoco model="smtm_insert_demo">
+  <!-- Insertion trajectory demo: connector is driven by a soft weld to a mocap target. -->
+  <include file="smtm_base_connector.xml"/>
+
+  <worldbody>
+    <body name="target" mocap="true" pos="0 0 0">
+      <geom type="sphere" size="0.0008" rgba="1 0.2 0.2 0.8" contype="0" conaffinity="0" group="1" mass="0"/>
+    </body>
+  </worldbody>
+
+  <equality>
+    <!-- relative pose at qpos0 is identity (both frames at origin), so target pose == connector pose -->
+    <weld name="drive" body1="target" body2="connector" solref="0.004 1" solimp="0.9 0.95 0.001"/>
+  </equality>
+</mujoco>

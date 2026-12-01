@@ -1,0 +1,15 @@
+{
+  "note": "TCP sites on the last common link, arm_<l|r>_link7. pos [m] and quat [w x y z] are that link's frame. Edited by ../../sg2_ee_gui.py; generate_smtm.py applies these to ffw_bg2_smtm*.xml.",
+  "left": {
+    "site": "left_gripper_site",
+    "link": "arm_l_link7",
+    "pos": [0.005, 0, -0.2270889],
+    "quat": [0.707106781, -5.55111512e-17, 0.707106781, 5.55111512e-17]
+  },
+  "right": {
+    "site": "right_gripper_site",
+    "link": "arm_r_link7",
+    "pos": [0.0365, 0.0006469003, -0.1592],
+    "quat": [0.923879539, 0, 0.382683416, 0]
+  }
+}
