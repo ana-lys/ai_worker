@@ -4,7 +4,7 @@
 Sets qpos straight from the file (no physics), loops forever; close the viewer
 to quit. Joints in the file but not in the model (wheels) are ignored.
 
-Needs MuJoCo >= 3.13 for scene_smtm.xml; the collision_checker venv has it:
+Needs MuJoCo >= 3.13 for scene_smtm.xml; the collision_checker venv has it (4.0.1):
   ~/robotis_ws/src/ai_worker/ffw_collision_checker/scripts/.venv/bin/python \
       play_joint_motion.py ~/joint_motion_recordings/run_20261111_131358.txt
 Options: --speed 0.5, --model <scene.xml>, --once

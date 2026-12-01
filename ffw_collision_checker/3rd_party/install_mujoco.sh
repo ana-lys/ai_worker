@@ -15,8 +15,8 @@ case "${ARCH}" in
 esac
 
 # 3. Target fixed version
-TAG_NAME="3.4.0"
-LATEST_VER="3.4.0"
+TAG_NAME="4.0.1"
+LATEST_VER="4.0.1"
 echo "[MuJoCo] Target version: ${LATEST_VER} (Tag: ${TAG_NAME})"
 
 # 4. Version Check / Skip Logic
