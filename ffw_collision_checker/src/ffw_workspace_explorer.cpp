@@ -103,7 +103,7 @@ void worker_thread(const std::string& xml_path, const std::vector<TargetPose>& t
         mju_zero(d->qvel, m->nv);
         if (m->nq >= 7 && m->jnt_type[0] == mjJNT_FREE)
             d->qpos[3] = 1.0;
-        mj_forward(m, d);
+        mj_fwdPosition(m, d);
 
         Eigen::Isometry3d target_r = targets[i].pose;
         std::deque<double> err_hist, dist_hist;
@@ -251,7 +251,7 @@ int main(int argc, char** argv) {
     mju_zero(temp_d->qpos, temp_m->nq);
     mju_zero(temp_d->qvel, temp_m->nv);
     if (temp_m->nq >= 7 && temp_m->jnt_type[0] == mjJNT_FREE) temp_d->qpos[3] = 1.0;
-    mj_forward(temp_m, temp_d);
+    mj_fwdPosition(temp_m, temp_d);
     
     int left_id = mj_name2id(temp_m, mjOBJ_SITE, "left_gripper_site");
     Eigen::Isometry3d init_l = Eigen::Isometry3d::Identity();

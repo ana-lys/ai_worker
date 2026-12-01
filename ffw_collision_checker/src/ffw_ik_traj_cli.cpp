@@ -242,7 +242,7 @@ public:
     gr = std::clamp(gr, kGripperRMin, kGripperRMax);
     applyGripper(m_, 'l', gl);
     applyGripper(m_, 'r', gr);
-    mj_forward(m_, d_);
+    mj_fwdPosition(m_, d_);
 
     const Eigen::Isometry3d start_l = sitePose(d_, site_l_), start_r = sitePose(d_, site_r_);
     const Eigen::Isometry3d target_l = req.contains("target_l") ? poseFrom(req["target_l"]) : start_l;
@@ -311,7 +311,7 @@ public:
     main_steps = steps;
     const bool main_converged = r.converged;
     if (polish_steps > 0 && !(r.converged && r.error < pcfg.tolerance)) runPhase(pcfg, pcol, polish_steps);
-    mj_forward(m_, d_);
+    mj_fwdPosition(m_, d_);
 
     // --- final pose report ---------------------------------------------
     ffw_ik::ContactResult contacts;

@@ -447,7 +447,7 @@ private:
     apply_group_to_mujoco(head_joint_bindings_, head_kin_pos_);
     apply_group_to_mujoco(lift_joint_bindings_, lift_kin_pos_);
 
-    mj_forward(ik_model_.get(), ik_data_.get());
+    mj_fwdPosition(ik_model_.get(), ik_data_.get());
     return true;
   }
 
@@ -524,7 +524,7 @@ private:
     if (ik_model_->nq >= 7 && ik_model_->jnt_type[0] == mjJNT_FREE) {
       ik_data_->qpos[3] = 1.0;
     }
-    mj_forward(ik_model_.get(), ik_data_.get());
+    mj_fwdPosition(ik_model_.get(), ik_data_.get());
 
     ik_solver_ = std::make_unique<ffw_ik::IKSolver>(ik_model_.get());
 

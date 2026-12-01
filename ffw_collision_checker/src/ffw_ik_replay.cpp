@@ -36,6 +36,7 @@
 
 #include <Eigen/Geometry>
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -105,7 +106,7 @@ int main(int argc, char **argv) {
     int j = mj_name2id(m, mjOBJ_JOINT, name.c_str());
     if (j >= 0) d->qpos[m->jnt_qposadr[j]] = val;
   }
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
 
   // Ticks
   std::ifstream ft(arg(argc, argv, "ticks", "ticks.csv"));
@@ -167,13 +168,19 @@ int main(int argc, char **argv) {
     for (int k = 1; k <= 7; ++k) out << ",q_" << side << k;
   out << "\n";
 
+  Eigen::Isometry3d prev_l = Eigen::Isometry3d::Identity(), prev_r = prev_l;
   for (const auto &v : ticks) {
     Eigen::Isometry3d tl = pose(v, 1);
     Eigen::Isometry3d raw_r = pose(v, 8);
     Eigen::Isometry3d tr = leash(raw_r, sitePose(d, id_r), leash_d, leash_a);
+    // As the teleop loop does: a moved target restarts the early-stop window,
+    // otherwise a stall latched under an old target never releases.
+    if (!tl.isApprox(prev_l, 1e-6) || !tr.isApprox(prev_r, 1e-6)) eh.clear();
+    prev_l = tl;
+    prev_r = tr;
     ffw_ik::StepResult res = solver.solveStep(d, tl, tr, cfg, col, eh, dh);
     (void)res;
-    mj_forward(m, d);
+    mj_fwdPosition(m, d);
     Eigen::Isometry3d ach = sitePose(d, id_r);
     double pe = (ach.translation() - raw_r.translation()).norm();
     double re = Eigen::AngleAxisd(raw_r.rotation() * ach.rotation().transpose()).angle();

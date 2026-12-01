@@ -14,6 +14,21 @@
 
 namespace ffw_ik {
 
+// Dense mass matrix, across MuJoCo versions: up to 3.x the sparse inertia is
+// d->qM and mj_fullM takes it explicitly; newer releases renamed it d->M and
+// mj_fullM reads it from d. Picks the right call at compile time.
+namespace {
+template <class D>
+auto fullMImpl(const mjModel* m, D* d, mjtNum* dst, int) -> decltype((void)d->qM) {
+  mj_fullM(m, dst, d->qM);
+}
+template <class D>
+void fullMImpl(const mjModel* m, D* d, mjtNum* dst, long) {
+  mj_fullM(m, d, dst);
+}
+}  // namespace
+static void denseMassMatrix(const mjModel* m, mjData* d, mjtNum* dst) { fullMImpl(m, d, dst, 0); }
+
 static double computeManipulability(mjModel* m, mjData* d, int id_l, int id_r, int nv, std::vector<mjtNum>& jacp_l, std::vector<mjtNum>& jacr_l, std::vector<mjtNum>& jacp_r, std::vector<mjtNum>& jacr_r, bool track_ori) {
     int task_dim = track_ori ? 12 : 6;
     Eigen::MatrixXd J = Eigen::MatrixXd::Zero(task_dim, nv);
@@ -265,7 +280,11 @@ StepResult IKSolver::solveStep(
 {
     StepResult result;
 
-    mj_forward(m_, d);
+    // Position stage only: kinematics, collision distances, mass matrix.
+    // The IK sets qpos directly and never steps physics, so mj_forward's
+    // velocity/actuation/acceleration and contact-force solve were pure
+    // overhead (~80% of the call, growing with the number of contacts).
+    mj_fwdPosition(m_, d);
 
     // End-effector error
     Eigen::Vector3d pos_l = Eigen::Vector3d::Map(d->site_xpos + 3 * id_l_);
@@ -417,11 +436,11 @@ StepResult IKSolver::solveStep(
     J_ = J_view;
 
     // Build mass-weighted Hessian: H = J^T W J + λ M
-    // mj_fullM densifies MuJoCo's sparse upper-triangular d->qM (already
-    // populated by mj_forward above) into a flat row-major array. M_ is
+    // mj_fullM densifies MuJoCo's sparse inertia (already populated by
+    // mj_fwdPosition above) into a flat row-major array. M_ is
     // symmetric so the column/row-major mismatch between MuJoCo and Eigen
     // is harmless.
-    mj_fullM(m_, M_.data(), d->qM);
+    denseMassMatrix(m_, d, M_.data());
     H_ = J_.transpose() * task_weight.asDiagonal() * J_;
     if (cfg.inertia_weight > 0.0) {
         H_.noalias() += cfg.inertia_weight * M_;
@@ -521,7 +540,7 @@ StepResult IKSolver::solveStep(
             G.col(j) = (gravityTorque(d) - tau0) / h;
             d->qpos[qa] = q0;
         }
-        mj_forward(m_, d);  // restore the clean state for the rest of the step
+        mj_fwdPosition(m_, d);  // restore the clean state for the rest of the step
         Eigen::VectorXd s2 = Eigen::VectorXd::Zero(nv_);
         for (int i = 0; i < nv_; ++i)
             if (tau_rated_(i) > 0.0) s2(i) = 1.0 / (tau_rated_(i) * tau_rated_(i));
@@ -848,6 +867,7 @@ Eigen::VectorXd IKSolver::gravityTorque(mjData *d) {
     mju_zero(d->qvel, nv_);
     mj_kinematics(m_, d);
     mj_comPos(m_, d);
+    mj_comVel(m_, d);  // rne reads cvel/cdof_dot; zero qvel -> zero, made explicit
     mj_rne(m_, d, 0, qfrc_scratch_.data());
     std::copy(qvel.begin(), qvel.end(), d->qvel);
     return Eigen::Map<const Eigen::Matrix<mjtNum, Eigen::Dynamic, 1>>(
@@ -859,7 +879,7 @@ double IKSolver::effortCost(mjData *d) {
     double c = 0.0;
     for (int i = 0; i < nv_; ++i)
         if (tau_rated_(i) > 0.0) c += 0.5 * std::pow(tau(i) / tau_rated_(i), 2);
-    mj_forward(m_, d);
+    mj_fwdPosition(m_, d);
     return c;
 }
 
@@ -1042,7 +1062,7 @@ bool IKSolver::clearToMargin(mjData* d, const SolverConfig& cfg, const Collision
     int stalled_steps = 0;
 
     for (int step = 0; step < max_steps; ++step) {
-        mj_forward(m_, d);
+        mj_fwdPosition(m_, d);
         ContactResult all;
         computeContacts(d, std::max(1, d->ncon), all, &col);
 
@@ -1069,7 +1089,7 @@ bool IKSolver::clearToMargin(mjData* d, const SolverConfig& cfg, const Collision
         mj_integratePos(m_, d->qpos, dq.data(), h);
     }
 
-    mj_forward(m_, d);
+    mj_fwdPosition(m_, d);
     ContactResult all;
     computeContacts(d, std::max(1, d->ncon), all, &col);
     if (final_min_dist)

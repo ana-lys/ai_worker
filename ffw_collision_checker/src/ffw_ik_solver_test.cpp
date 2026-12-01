@@ -231,7 +231,7 @@ static bool isPoseLegal(mjModel *m, mjData *d, const Eigen::VectorXd &q,
 
   mju_copy(d->qpos, q.data(), m->nq);
   mju_zero(d->qvel, m->nv);
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
   const double dist = minContactDist(d);
   const bool ok = !std::isfinite(dist) || dist >= min_clearance;
   if (out_dist)
@@ -239,7 +239,7 @@ static bool isPoseLegal(mjModel *m, mjData *d, const Eigen::VectorXd &q,
 
   mju_copy(d->qpos, qbak.data(), m->nq);
   mju_copy(d->qvel, vbak.data(), m->nv);
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
   return ok;
 }
 
@@ -304,7 +304,7 @@ static bool gripperSitesAtPose(mjModel *m, mjData *d, const Eigen::VectorXd &q,
   out_r.setIdentity();
   mju_copy(d->qpos, q.data(), m->nq);
   mju_zero(d->qvel, m->nv);
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
   out_l.translation() = Eigen::Vector3d::Map(d->site_xpos + 3 * left_id);
   out_r.translation() = Eigen::Vector3d::Map(d->site_xpos + 3 * right_id);
   out_l.linear() =
@@ -318,7 +318,7 @@ static bool gripperSitesAtPose(mjModel *m, mjData *d, const Eigen::VectorXd &q,
 
   mju_copy(d->qpos, qbak.data(), m->nq);
   mju_copy(d->qvel, vbak.data(), m->nv);
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
   return true;
 }
 
@@ -365,7 +365,7 @@ void run_benchmark_parallel(mjModel* m, int num_tests, const ffw_ik::SolverConfi
         Eigen::VectorXd start_q(m->nq);
         mju_zero(d->qpos, m->nq);
         if (m->nq >= 7 && m->jnt_type[0] == mjJNT_FREE) d->qpos[3] = 1.0;
-        mj_forward(m, d);
+        mj_fwdPosition(m, d);
         const Eigen::Map<const Eigen::VectorXd> zero_q(d->qpos, m->nq);
         
         double start_dist = 0.0;
@@ -389,7 +389,7 @@ void run_benchmark_parallel(mjModel* m, int num_tests, const ffw_ik::SolverConfi
 
           mjData *thread_d = mj_makeData(m);
           mju_copy(thread_d->qpos, start_q.data(), m->nq);
-          mj_forward(m, thread_d);
+          mj_fwdPosition(m, thread_d);
 
           ffw_ik::SolverConfig thread_cfg = solver_cfg;
           thread_cfg.nullspace_type = type;
@@ -554,7 +554,7 @@ void run_map_ee_twist_tests(mjModel *m, mjData *d, UnitTestReporter &rep) {
   mju_zero(d->qpos, m->nq);
   mju_zero(d->qvel, m->nv);
   if (m->nq >= 7 && m->jnt_type[0] == mjJNT_FREE) d->qpos[3] = 1.0;
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
 
   std::vector<mjtNum> qpos_before(m->nq);
   mju_copy(qpos_before.data(), d->qpos, m->nq);
@@ -645,7 +645,7 @@ void run_clear_to_margin_tests(mjModel *m, mjData *d, UnitTestReporter &rep) {
   mju_zero(d->qpos, m->nq);
   mju_zero(d->qvel, m->nv);
   if (m->nq >= 7 && m->jnt_type[0] == mjJNT_FREE) d->qpos[3] = 1.0;
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
   home_q = Eigen::Map<const Eigen::VectorXd>(d->qpos, m->nq);
 
   // Rejection-sample a pose that collides with the static pole (or any
@@ -659,7 +659,7 @@ void run_clear_to_margin_tests(mjModel *m, mjData *d, UnitTestReporter &rep) {
     Eigen::VectorXd cand = sampleRandomPose(m, home_q, rng);
     mju_copy(d->qpos, cand.data(), m->nq);
     mju_zero(d->qvel, m->nv);
-    mj_forward(m, d);
+    mj_fwdPosition(m, d);
     double dist = minContactDist(d);
     if (dist < col.collision_margin - 0.02) {
       q_start = cand;
@@ -673,7 +673,7 @@ void run_clear_to_margin_tests(mjModel *m, mjData *d, UnitTestReporter &rep) {
 
   mju_copy(d->qpos, q_start.data(), m->nq);
   mju_zero(d->qvel, m->nv);
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
   rep.check(start_dist < col.collision_margin,
             "clearToMargin: pre-clear min_dist < margin (sanity)");
 
@@ -769,7 +769,7 @@ int main(int argc, char **argv) {
   mju_zero(d->qvel, m->nv);
   if (m->nq >= 7 && m->jnt_type[0] == mjJNT_FREE)
     d->qpos[3] = 1.0;
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
 
   if (is_unit_tests) {
     int rc = run_unit_tests(m, d);
@@ -856,7 +856,7 @@ int main(int argc, char **argv) {
   bool running = true;
 
   while (running) {
-    mj_forward(m, d);
+    mj_fwdPosition(m, d);
 
     const Eigen::Map<const Eigen::VectorXd> start_q_map(d->qpos, m->nq);
     const Eigen::VectorXd start_q = start_q_map;
@@ -905,7 +905,7 @@ int main(int argc, char **argv) {
 
       mjData *thread_d = mj_makeData(m);
       mju_copy(thread_d->qpos, start_q.data(), m->nq);
-      mj_forward(m, thread_d);
+      mj_fwdPosition(m, thread_d);
 
       ffw_ik::SolverConfig thread_cfg = solver_cfg;
       thread_cfg.nullspace_type = type;
@@ -1044,7 +1044,7 @@ int main(int argc, char **argv) {
       for (const auto &q : trajectory) {
         mju_copy(d->qpos, q.data(), m->nq);
         mju_zero(d->qvel, m->nv);
-        mj_forward(m, d);
+        mj_fwdPosition(m, d);
         if (!viewer.render(d)) {
           running = false;
           break;
@@ -1055,14 +1055,14 @@ int main(int argc, char **argv) {
     }
 
     // Post-motion clearance guard for the main state
-    mj_forward(m, d);
+    mj_fwdPosition(m, d);
     const double main_final_dist = minContactDist(d);
     if (!success ||
         (std::isfinite(main_final_dist) && main_final_dist < kMinClearance)) {
       std::cerr << "Restoring start pose (failed or below clearance).\n";
       mju_copy(d->qpos, start_q.data(), m->nq);
       mju_zero(d->qvel, m->nv);
-      mj_forward(m, d);
+      mj_fwdPosition(m, d);
     }
 
     // Flash success/failure colour in viewer

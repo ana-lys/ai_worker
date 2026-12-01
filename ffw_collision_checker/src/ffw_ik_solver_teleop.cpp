@@ -68,6 +68,22 @@ struct MenuItem {
 };
 using MenuProvider = std::function<std::vector<MenuItem>(const std::string &page)>;
 
+// mjv_moveCamera across MuJoCo versions: older releases take the scene (for
+// its frustum scale), newer ones dropped that argument. Picked at compile time;
+// cam is a template type so the branch not taken is never type-checked.
+template <class S, class C>
+auto moveCameraImpl(const mjModel *m, int a, mjtNum dx, mjtNum dy, S *scn, C *cam, int)
+    -> decltype(mjv_moveCamera(m, a, dx, dy, scn, cam)) {
+  mjv_moveCamera(m, a, dx, dy, scn, cam);
+}
+template <class S, class C>
+void moveCameraImpl(const mjModel *m, int a, mjtNum dx, mjtNum dy, S *, C *cam, long) {
+  mjv_moveCamera(m, a, dx, dy, cam);
+}
+inline void moveCamera(const mjModel *m, int a, mjtNum dx, mjtNum dy, mjvScene *scn, mjvCamera *cam) {
+  moveCameraImpl(m, a, dx, dy, scn, cam, 0);
+}
+
 class SimpleViewer {
 public:
   explicit SimpleViewer(mjModel *model) : m_(model) {
@@ -326,13 +342,13 @@ public:
       action = shift ? mjMOUSE_ROTATE_H : mjMOUSE_ROTATE_V;
     else
       action = mjMOUSE_ZOOM;
-    mjv_moveCamera(m_, action, dx / vh, dy / vh, &scn_, drag_cam_);
+    moveCamera(m_, action, dx / vh, dy / vh, &scn_, drag_cam_);
   }
 
   void onScroll(double dy) {
     double x = 0, y = 0;
     glfwGetCursorPos(window_, &x, &y);
-    mjv_moveCamera(m_, mjMOUSE_ZOOM, 0, -0.05 * dy, &scn_, camAt(y));
+    moveCamera(m_, mjMOUSE_ZOOM, 0, -0.05 * dy, &scn_, camAt(y));
   }
 
   bool render(mjData *d) {
@@ -1450,7 +1466,7 @@ public:
       }
     }
 
-    mj_forward(m, d);
+    mj_fwdPosition(m, d);
 
     int left_id = mj_name2id(m, mjOBJ_SITE, "left_gripper_site");
     int right_id = mj_name2id(m, mjOBJ_SITE, "right_gripper_site");
@@ -1606,7 +1622,7 @@ public:
 
     // The snap.
     mju_copy(d->qpos, q_cmd.data(), m->nq);
-    mj_forward(m, d);
+    mj_fwdPosition(m, d);
 
     // rail_free: the external controller is trusted to already be
     // collision-safe (e.g. a trained/validated policy) -- q_cmd is already
@@ -1622,7 +1638,7 @@ public:
       // is a no-op here but keeps prev_qpos meaningful if a future edit
       // reorders this block.
       mju_copy(d->qpos, q_cmd.data(), m->nq);
-      mj_forward(m, d);
+      mj_fwdPosition(m, d);
 
       // Critical check over ALL contacts (not just top-k) — a 6th-closest
       // violator must not be invisible.
@@ -1669,7 +1685,7 @@ public:
             double frac = step / 10.0;
             for (int i = 0; i < m->nq; ++i)
               d->qpos[i] = prev_qpos[i] + frac * (corrected[i] - prev_qpos[i]);
-            mj_forward(m, d);
+            mj_fwdPosition(m, d);
             ffw_ik::ContactResult probe;
             solver.computeContacts(d, std::max(1, d->ncon), probe, &col);
             if (probe.closest.empty() || probe.closest.front().clearance() >= 0.0) {
@@ -1681,7 +1697,7 @@ public:
             // nothing better is available; hold it anyway, same as any other
             // rail failure mode.
             mju_copy(d->qpos, prev_qpos.data(), m->nq);
-            mj_forward(m, d);
+            mj_fwdPosition(m, d);
           }
           RCLCPP_WARN(this->get_logger(),
                       "/qpos_rail: correction did not fully converge "
@@ -2945,7 +2961,7 @@ public:
         real_d->qpos[m->jnt_qposadr[jnt_id]] = latest_real_joints_.position[i];
       }
     }
-    mj_forward(m, real_d);
+    mj_fwdPosition(m, real_d);
 
     int left_id = mj_name2id(m, mjOBJ_SITE, "left_gripper_site");
     int right_id = mj_name2id(m, mjOBJ_SITE, "right_gripper_site");
@@ -3074,7 +3090,7 @@ int main(int argc, char **argv) {
   mju_zero(d->qvel, m->nv);
   if (m->nq >= 7 && m->jnt_type[0] == mjJNT_FREE)
     d->qpos[3] = 1.0;
-  mj_forward(m, d);
+  mj_fwdPosition(m, d);
 
   int left_id = mj_name2id(m, mjOBJ_SITE, "left_gripper_site");
   int right_id = mj_name2id(m, mjOBJ_SITE, "right_gripper_site");
@@ -3677,15 +3693,17 @@ int main(int argc, char **argv) {
       node->apply_home_reset(m, d);
       node->apply_pose_load(m, d);
 
-      // Process any hardware sync requests before mj_forward
+      // Process any hardware sync requests before mj_fwdPosition
       node->apply_hardware_sync(m, d);
     }
 
     // Sync grippers and mimics to MuJoCo qpos
     node->apply_gripper_sync(m, d);
 
-    // Ensure simulation state is updated for rendering
-    mj_forward(m, d);
+    // Refresh poses + contacts for the leash and rendering. Position stage
+    // only: nothing here reads forces/accelerations, and the full mj_forward
+    // contact-force solve grew ~3x with newer MuJoCo's contact counts.
+    mj_fwdPosition(m, d);
 
     // Dynamic error-bounding clamp (Leash)
     Eigen::Isometry3d achieved_l = Eigen::Isometry3d::Identity();

@@ -247,7 +247,7 @@ public:
 
   // ----------------------------------------------------------
   // f1 — dual-arm EE-velocity -> joint-velocity diagnostic map.
-  // Pure DLS map: does NOT mutate d->qpos (no write, no mj_forward —
+  // Pure DLS map: does NOT mutate d->qpos (no write, no mj_fwdPosition —
   // d must already be kinematically consistent).
   //   ee_twist: 12D world-frame [v_l(3); w_l(3); v_r(3); w_r(3)] — the
   //             same stacked task-row shape solveStep builds for the
@@ -274,7 +274,7 @@ public:
   // to >= its pair's d_safe (collision_margin or a pair_margins
   // override), and STOPS as soon as every clearance >= -tol, or a step-to-step improvement plateau
   // is detected, or max_steps is hit — it never chases equilibrium.
-  // Mutates d->qpos (mj_forward + mj_integratePos) regardless of the
+  // Mutates d->qpos (mj_fwdPosition + mj_integratePos) regardless of the
   // return value: a false return still leaves d at whatever partial
   // progress was made, for the caller to use (e.g. an interpolation
   // fallback against a known-safe pose).

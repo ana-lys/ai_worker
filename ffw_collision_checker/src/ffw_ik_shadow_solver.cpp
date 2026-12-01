@@ -288,7 +288,7 @@ private:
       d_->mocap_quat[4 * mid + 2] = q.y();
       d_->mocap_quat[4 * mid + 3] = q.z();
     }
-    mj_forward(m_, d_);
+    mj_fwdPosition(m_, d_);
 
     // Primary's live settings.
     ffw_ik::SolverConfig cfg = ffw_ik::teleopSolverConfig();
@@ -385,7 +385,7 @@ private:
           d_->qpos[m_->jnt_qposadr[j]] = q;
         }
       }
-      mj_forward(m_, d_);
+      mj_fwdPosition(m_, d_);
       ffw_ik::IKSolver solver(m_);
       std::deque<double> err_hist, dist_hist;
       std::vector<Eigen::Isometry3d> pl{sitePose(d_, left_site_)}, pr{sitePose(d_, right_site_)};
@@ -422,7 +422,7 @@ private:
     if (best_attempt > 0)
       notes.push_back("solved from restart seed " + std::to_string(best_attempt) +
                       " (live seed did not converge); the EE path starts at that seed");
-    mj_forward(m_, d_);
+    mj_fwdPosition(m_, d_);
 
     // Response.
     const Eigen::Isometry3d ach_l = sitePose(d_, left_site_);
