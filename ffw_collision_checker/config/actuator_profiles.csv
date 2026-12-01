@@ -1,0 +1,21 @@
+# Arm actuator identification profiles for ffw_sg2 (arms only, 14 joints).
+# k_nm_per_a/i0_a/curve_fit_voltage_v: Step-0 K priors, copied from the header
+#   of each 3rd_party/robotis_ffw/*_digitized_curve.csv (already fit there).
+# j_rotor_kgm2/ia0_kgm2: ESTIMATED (Robotis publishes neither combined nor
+#   rotor-only inertia) as a thin-ring rotor, J_rotor = 0.6 * (0.15*weight_kg) * (diameter_m/2)^2,
+#   ia0_kgm2 = gear_ratio^2 * j_rotor_kgm2. Prior only -- refine later via Fourier excitation.
+index,joint_name,actuator_type,gear_ratio,weight_kg,diameter_m,k_nm_per_a,i0_a,curve_fit_voltage_v,j_rotor_kgm2,ia0_kgm2,rated_torque_nm,rated_current_a,no_load_speed_rpm
+0,arm_l_joint1,ym080_230_r099_rh,99.0,1.200,0.080,5.329,2.330,24.10,1.728000e-04,1.693613,26.0,10.7,32.2
+1,arm_l_joint2,ym080_230_r099_rh,99.0,1.200,0.080,5.329,2.330,24.10,1.728000e-04,1.693613,26.0,10.7,32.2
+2,arm_l_joint3,ym080_230_r099_rh,99.0,1.200,0.080,5.329,2.330,24.10,1.728000e-04,1.693613,26.0,10.7,32.2
+3,arm_l_joint4,ym070_210_r099_rh,99.0,0.790,0.070,3.415,3.467,23.99,8.709750e-05,0.853643,14.6,11.0,57.3
+4,arm_l_joint5,ym070_210_r099_rh,99.0,0.790,0.070,3.415,3.467,23.99,8.709750e-05,0.853643,14.6,11.0,57.3
+5,arm_l_joint6,ym070_210_r099_rh,99.0,0.790,0.070,3.415,3.467,23.99,8.709750e-05,0.853643,14.6,11.0,57.3
+6,arm_l_joint7,ph42_020_s300_r,303.75,0.340,0.042,4.598,0.344,23.25,1.349460e-05,1.245067,5.1,1.5,32.7
+7,arm_r_joint1,ym080_230_r099_rh,99.0,1.200,0.080,5.329,2.330,24.10,1.728000e-04,1.693613,26.0,10.7,32.2
+8,arm_r_joint2,ym080_230_r099_rh,99.0,1.200,0.080,5.329,2.330,24.10,1.728000e-04,1.693613,26.0,10.7,32.2
+9,arm_r_joint3,ym080_230_r099_rh,99.0,1.200,0.080,5.329,2.330,24.10,1.728000e-04,1.693613,26.0,10.7,32.2
+10,arm_r_joint4,ym070_210_r099_rh,99.0,0.790,0.070,3.415,3.467,23.99,8.709750e-05,0.853643,14.6,11.0,57.3
+11,arm_r_joint5,ym070_210_r099_rh,99.0,0.790,0.070,3.415,3.467,23.99,8.709750e-05,0.853643,14.6,11.0,57.3
+12,arm_r_joint6,ym070_210_r099_rh,99.0,0.790,0.070,3.415,3.467,23.99,8.709750e-05,0.853643,14.6,11.0,57.3
+13,arm_r_joint7,ph42_020_s300_r,303.75,0.340,0.042,4.598,0.344,23.25,1.349460e-05,1.245067,5.1,1.5,32.7

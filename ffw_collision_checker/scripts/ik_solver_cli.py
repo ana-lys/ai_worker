@@ -3,8 +3,8 @@
 EE soft locks, pose save/load, and IK solver control.
 
 Features:
-  - List joints with LOCKED/SOFT/FREE status
-  - Toggle individual joint soft locks (via /teleop_locks, ±3° slack)
+  - List joints with LOCKED/FREE status
+  - Toggle individual joint locks (via /teleop_locks, frozen in the IK solve)
   - Toggle EE yaw/roll/pitch soft locks (submenu, lock both / unlock both)
   - Toggle joint groups (left_arm / right_arm / lift)
   - Save/load poses to file
@@ -276,7 +276,7 @@ class IKSolverCLI(Node):
 
     def get_joints_raw(self):
         """Call /ik_solver/list_joints and return (raw_message, [(name, status), ...]).
-        status is 'LOCKED', 'SOFT', or 'FREE'."""
+        status is 'LOCKED' or 'FREE'."""
         req = Trigger.Request()
         future = self.list_joints_client.call_async(req)
         rclpy.spin_until_future_complete(self, future)
@@ -292,8 +292,6 @@ class IKSolverCLI(Node):
                 raw_status = match.group(1).strip()
                 if 'LOCKED' in raw_status:
                     status = 'LOCKED'
-                elif 'SOFT' in raw_status:
-                    status = 'SOFT'
                 else:
                     status = 'FREE'
                 jname = match.group(2).strip()
@@ -355,7 +353,8 @@ class IKSolverCLI(Node):
         press_enter()
 
     def action_toggle_joint(self):
-        """Toggle lock on individual joints via /teleop_locks. Arrow-key menu with live status."""
+        """Toggle lock on individual joints via /teleop_locks (frozen in the
+        IK solve). Arrow-key menu with live status."""
         while True:
             _, joints = self.get_joints_raw()
             if not joints:
@@ -365,12 +364,12 @@ class IKSolverCLI(Node):
 
             options = []
             for jname, status in joints:
-                color = "\033[31m" if status == 'LOCKED' else ("\033[33m" if status == 'SOFT' else "\033[32m")
+                color = "\033[31m" if status == 'LOCKED' else "\033[32m"
                 options.append(f"{color}{status}\033[0m  {jname}")
 
             options.append("\033[90m← Back\033[0m")
 
-            idx = select_menu(options, "Toggle Joint Lock  (soft, ±3° slack)  [1-9=shortcut  ←=back]")
+            idx = select_menu(options, "Toggle Joint Lock  (frozen in IK solve)  [1-9=shortcut  ←=back]")
             if idx is None or idx == len(options) - 1:
                 return
 
@@ -1494,8 +1493,8 @@ class IKSolverCLI(Node):
             roll_label = "LOCKED" if self.ee_roll_locked else "unlocked"
             pitch_label = "LOCKED" if self.ee_pitch_locked else "unlocked"
             main_options = [
-                "List joints                         (LOCKED/SOFT/FREE status)",
-                "Toggle joint lock                   (soft, with slack)",
+                "List joints                         (LOCKED/FREE status)",
+                "Toggle joint lock                   (frozen in IK solve)",
                 f"Toggle EE RPY lock     [yaw:{yaw_color}{yaw_label}\033[0m "
                 f"roll:{roll_color}{roll_label}\033[0m "
                 f"pitch:{pitch_color}{pitch_label}\033[0m]",

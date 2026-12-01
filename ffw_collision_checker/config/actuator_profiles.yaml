@@ -1,0 +1,95 @@
+# Arm actuator identification profiles for ffw_sg2 (arms only -- gripper is
+# treated as static, lift/head/wheels are out of scope for now, see
+# iksolver_functions_plan.md discussion / PLAN.md gravity-comp identification).
+#
+# k_nm_per_a / i0_a / curve_fit_voltage_v are Step-0 K priors, fit from the
+# Robotis performance-graph curves already committed at
+# 3rd_party/robotis_ffw/*_digitized_curve.csv (values copied verbatim from
+# each file's own header comment -- not re-derived here).
+#
+# j_rotor_kgm2 / ia0_kgm2 are ESTIMATED, not from a datasheet: Robotis
+# publishes neither combined nor rotor-only inertia for these actuators.
+# Estimated as a thin-ring rotor: J_rotor = rotor_shape_factor * m_rotor * r^2,
+# with m_rotor = rotor_mass_fraction * total actuator weight and r = half the
+# outer housing dimension. Treat ia0_kgm2 as a prior for the slow-sweep fit
+# only (qdd ~ 0 there); refine later via Fourier excitation per PLAN.md.
+
+assumptions:
+  rotor_mass_fraction: 0.15   # m_rotor / m_total (rotor is a small slice of total actuator mass)
+  rotor_shape_factor: 0.6     # k in J_rotor = k * m_rotor * r^2 (thin-ring approx, magnets near rim)
+
+actuator_types:
+  ym080_230_r099_rh:
+    joints: [arm_l_joint1, arm_l_joint2, arm_l_joint3, arm_r_joint1, arm_r_joint2, arm_r_joint3]
+    weight_kg: 1.200
+    diameter_m: 0.080
+    length_m: 0.0781
+    hollow_shaft_m: 0.019
+    gear_ratio: 99.0
+    stall_torque_nm: 61.4
+    rated_torque_nm: 26.0
+    rated_current_a: 10.7
+    no_load_speed_rpm: 32.2
+    nominal_voltage_v: 24.0
+    curve_file: ../3rd_party/robotis_ffw/ym080_230_r099_digitized_curve.csv
+    k_nm_per_a: 5.329
+    i0_a: 2.330
+    curve_fit_voltage_v: 24.10
+    j_rotor_kgm2: 1.728000e-04
+    ia0_kgm2: 1.693613
+
+  ym070_210_r099_rh:
+    joints: [arm_l_joint4, arm_l_joint5, arm_l_joint6, arm_r_joint4, arm_r_joint5, arm_r_joint6]
+    weight_kg: 0.790
+    diameter_m: 0.070
+    length_m: 0.0711
+    hollow_shaft_m: 0.014
+    gear_ratio: 99.0
+    stall_torque_nm: 31.7
+    rated_torque_nm: 14.6
+    rated_current_a: 11.0
+    no_load_speed_rpm: 57.3
+    nominal_voltage_v: 24.0
+    curve_file: ../3rd_party/robotis_ffw/ym070_210_r099_digitized_curve.csv
+    k_nm_per_a: 3.415
+    i0_a: 3.467
+    curve_fit_voltage_v: 23.99
+    j_rotor_kgm2: 8.709750e-05
+    ia0_kgm2: 0.853643
+
+  ph42_020_s300_r:
+    joints: [arm_l_joint7, arm_r_joint7]
+    weight_kg: 0.340
+    width_m: 0.042
+    height_m: 0.084
+    depth_m: 0.042
+    gear_ratio: 303.75
+    rated_torque_nm: 5.1
+    rated_current_a: 1.5
+    no_load_speed_rpm: 32.7
+    nominal_voltage_v: 24.0
+    curve_file: ../3rd_party/robotis_ffw/ph42_020_s300_r_digitized_curve.csv
+    k_nm_per_a: 4.598
+    i0_a: 0.344
+    curve_fit_voltage_v: 23.25
+    j_rotor_kgm2: 1.349460e-05
+    ia0_kgm2: 1.245067
+
+# Explicit per-joint order matching an arms-only 14-DOF identification model
+# (left arm 1-7 then right arm 1-7). Use this list's order for Q/QD/QDD/I
+# columns and for the K / N_gear / Ia0 arrays passed into joint_id.py.
+joints:
+  - {index: 0,  name: arm_l_joint1, type: ym080_230_r099_rh}
+  - {index: 1,  name: arm_l_joint2, type: ym080_230_r099_rh}
+  - {index: 2,  name: arm_l_joint3, type: ym080_230_r099_rh}
+  - {index: 3,  name: arm_l_joint4, type: ym070_210_r099_rh}
+  - {index: 4,  name: arm_l_joint5, type: ym070_210_r099_rh}
+  - {index: 5,  name: arm_l_joint6, type: ym070_210_r099_rh}
+  - {index: 6,  name: arm_l_joint7, type: ph42_020_s300_r}
+  - {index: 7,  name: arm_r_joint1, type: ym080_230_r099_rh}
+  - {index: 8,  name: arm_r_joint2, type: ym080_230_r099_rh}
+  - {index: 9,  name: arm_r_joint3, type: ym080_230_r099_rh}
+  - {index: 10, name: arm_r_joint4, type: ym070_210_r099_rh}
+  - {index: 11, name: arm_r_joint5, type: ym070_210_r099_rh}
+  - {index: 12, name: arm_r_joint6, type: ym070_210_r099_rh}
+  - {index: 13, name: arm_r_joint7, type: ph42_020_s300_r}

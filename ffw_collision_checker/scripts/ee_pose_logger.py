@@ -12,8 +12,15 @@ Empty name = auto 'snap_HHMMSS'. The 'last pose name' line updates after
 every save as confirmation.
   Ctrl-C -> quit.
 
-Each saved JSON object: {name, wall_time, saved_at, ee_l, ee_r, joints}.
+Each saved JSON object: {name, wall_time, saved_at, ee_l, ee_r, ee_l_marker,
+ee_r_marker, joints}.
 The EE entries carry xyz + quat + rpy (extrinsic-XYZ, protocol.py convention).
+The "_marker" entries are the SAME pose re-expressed in --marker-frame (default
+"marker_frame", the AprilTag board frame broadcast by ffw_odom's
+marker_frame_broadcaster -- see ik_solver_cli.py's GLOBAL_LIMIT_FRAME) via a
+live TF lookup at save time; null if that transform isn't available right now
+(marker not visible / frame not being broadcast) -- fails open like
+ik_solver_cli.py's own marker-frame capture, never blocks a save.
 joints is the raw /joint_states float arrays (names/position/velocity), or
 null when no joint-state publisher is up (sim-only mode).
 
@@ -33,6 +40,7 @@ import time
 import tty
 
 import rclpy
+import tf2_ros
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
@@ -58,19 +66,65 @@ def quat_to_rpy(x, y, z, w):
     return (roll, pitch, yaw)
 
 
+def quat_mul(q1, q2):
+    """Hamilton product q1 (x)= q2, each an (x, y, z, w) tuple. Mirrors
+    ik_solver_cli.py's _quat_mul."""
+    x1, y1, z1, w1 = q1
+    x2, y2, z2, w2 = q2
+    return (
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    )
+
+
+def quat_to_rotmat(q):
+    """3x3 rotation matrix (3 row tuples) from an (x, y, z, w) quaternion.
+    Mirrors ik_solver_cli.py's _quat_to_rotmat."""
+    x, y, z, w = q
+    return (
+        (1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+        (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+        (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)),
+    )
+
+
+def transform_pos_quat(transform, pos, quat):
+    """Apply a geometry_msgs/TransformStamped to a (pos, quat) pair (quat as
+    an (x, y, z, w) tuple). Hand-rolled to match ik_solver_cli.py's
+    _transform_pose instead of pulling in tf2_geometry_msgs."""
+    tt = transform.transform.translation
+    tq = (transform.transform.rotation.x, transform.transform.rotation.y,
+          transform.transform.rotation.z, transform.transform.rotation.w)
+    R = quat_to_rotmat(tq)
+    px, py, pz = pos
+    out_pos = (
+        tt.x + R[0][0] * px + R[0][1] * py + R[0][2] * pz,
+        tt.y + R[1][0] * px + R[1][1] * py + R[1][2] * pz,
+        tt.z + R[2][0] * px + R[2][1] * py + R[2][2] * pz,
+    )
+    out_quat = quat_mul(tq, quat)
+    return out_pos, out_quat
+
+
 def ros_stamp_sec(msg):
     return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 
 
 class EEPoseLogger(Node):
-    """Caches the newest message per topic; nothing else."""
+    """Caches the newest message per topic, plus a TF buffer for the
+    marker-frame lookup done at save time."""
 
-    def __init__(self):
+    def __init__(self, marker_frame):
         super().__init__("ee_pose_logger")
         qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
                          history=HistoryPolicy.KEEP_LAST,
                          durability=DurabilityPolicy.VOLATILE,
                          depth=1)
+        self.marker_frame = marker_frame
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.latest = {"ee_l": None, "ee_r": None, "joints": None}
         self.sub_ee_l = self.create_subscription(PoseStamped, EE_TOPIC_L,
                                                  self._on_ee_l, qos)
@@ -88,6 +142,17 @@ class EEPoseLogger(Node):
     def _on_joints(self, msg):
         self.latest["joints"] = msg
 
+    def lookup_marker_transform(self, source_frame):
+        """Single non-blocking TF lookup attempt (marker_frame <- source_frame),
+        whatever is currently buffered. Returns the TransformStamped, or None
+        if unavailable right now -- fail-open, mirrors ik_solver_cli.py's
+        _lookup_profile_transform (deliberately no internal spin/retry)."""
+        try:
+            return self.tf_buffer.lookup_transform(
+                self.marker_frame, source_frame, rclpy.time.Time())
+        except tf2_ros.TransformException:
+            return None
+
 
 def ee_to_dict(msg):
     if msg is None:
@@ -99,6 +164,31 @@ def ee_to_dict(msg):
         "frame": msg.header.frame_id,
         "pos": [round(p.x, 6), round(p.y, 6), round(p.z, 6)],
         "quat": [round(q.x, 6), round(q.y, 6), round(q.z, 6), round(q.w, 6)],
+        "rpy_rad": [round(r, 6), round(pi, 6), round(y, 6)],
+        "rpy_deg": [round(math.degrees(r), 3), round(math.degrees(pi), 3),
+                    round(math.degrees(y), 3)],
+    }
+
+
+def ee_to_marker_dict(msg, node):
+    """Same shape as ee_to_dict(), but the pose re-expressed in
+    node.marker_frame via a live TF lookup from msg's OWN frame_id. Returns
+    None if there's no achieved pose yet, or if the transform isn't available
+    right now (marker not visible) -- fail-open, never raises."""
+    if msg is None:
+        return None
+    t = node.lookup_marker_transform(msg.header.frame_id)
+    if t is None:
+        return None
+    p, q = msg.pose.position, msg.pose.orientation
+    out_pos, out_quat = transform_pos_quat(
+        t, (p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
+    r, pi, y = quat_to_rpy(*out_quat)
+    return {
+        "stamp": round(ros_stamp_sec(msg), 6),
+        "frame": node.marker_frame,
+        "pos": [round(v, 6) for v in out_pos],
+        "quat": [round(v, 6) for v in out_quat],
         "rpy_rad": [round(r, 6), round(pi, 6), round(y, 6)],
         "rpy_deg": [round(math.degrees(r), 3), round(math.degrees(pi), 3),
                     round(math.degrees(y), 3)],
@@ -175,16 +265,34 @@ def fmt_ee(label, d):
             f"roll={r[0]:+6.1f} pitch={r[1]:+6.1f} yaw={r[2]:+6.1f}")
 
 
+def fmt_marker(label, d, marker_frame, have_msg):
+    """One short xyz+rpy line for the marker-frame pose, or a visible
+    'tracking lost' notice (mirrors ik_solver_cli.py's wording) when the TF
+    lookup failed -- so you notice a bad capture BEFORE pressing Enter."""
+    if d is not None:
+        p, r = d["pos"], d["rpy_deg"]
+        return (f"{label}* x={p[0]:+.4f} y={p[1]:+.4f} z={p[2]:+.4f}   "
+                f"roll={r[0]:+6.1f} pitch={r[1]:+6.1f} yaw={r[2]:+6.1f}"
+                f"  [{marker_frame}]")
+    if not have_msg:
+        return f"{label}*  (no pose msg yet)"
+    return f"{label}*  (tracking lost -- no transform into '{marker_frame}')"
+
+
 def main():
     ap = argparse.ArgumentParser(description="Named EE-pose snapshot logger")
     ap.add_argument("--out-dir", default="./ee_logs",
                     help="directory for the snapshot file (default ./ee_logs)")
     ap.add_argument("--snap-file", default="ee_pose_snapshots.jsonl",
                     help="snapshot file name inside --out-dir")
+    ap.add_argument("--marker-frame", default="marker_frame",
+                    help="TF frame each snapshot is also captured in "
+                         "(default 'marker_frame', the AprilTag board frame "
+                         "-- see ik_solver_cli.py's GLOBAL_LIMIT_FRAME)")
     args = ap.parse_args()
 
     rclpy.init()
-    node = EEPoseLogger()
+    node = EEPoseLogger(args.marker_frame)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     os.makedirs(args.out_dir, exist_ok=True)
@@ -212,10 +320,17 @@ def main():
     def live_ee_r():
         return ee_to_dict(node.latest["ee_r"])
 
+    def live_ee_l_marker():
+        return ee_to_marker_dict(node.latest["ee_l"], node)
+
+    def live_ee_r_marker():
+        return ee_to_marker_dict(node.latest["ee_r"], node)
+
     def save():
-        """Capture + write one snapshot: the pose is whatever is newest at the
-        Enter press. The buffer is deliberately left intact so the next pose is
-        named by backspacing over the previous name."""
+        """Capture + write one snapshot: the pose (native AND marker-frame)
+        is whatever is newest/available at the Enter press. The buffer is
+        deliberately left intact so the next pose is named by backspacing
+        over the previous name."""
         nonlocal last_name, n_saved
         host = time.time()
         name = name_buf.strip() or time.strftime("snap_%H%M%S")
@@ -225,6 +340,8 @@ def main():
             "saved_at": round(host, 6),
             "ee_l": live_ee_l(),
             "ee_r": live_ee_r(),
+            "ee_l_marker": live_ee_l_marker(),
+            "ee_r_marker": live_ee_r_marker(),
             "joints": joints_to_dict(node.latest["joints"]),
         }
         fh.write(json.dumps(obj) + "\n")
@@ -270,6 +387,10 @@ def main():
                     dirty = False
                     lines = [fmt_ee("L", live_ee_l()),
                              fmt_ee("R", live_ee_r()),
+                             fmt_marker("L", live_ee_l_marker(), node.marker_frame,
+                                        node.latest["ee_l"] is not None),
+                             fmt_marker("R", live_ee_r_marker(), node.marker_frame,
+                                        node.latest["ee_r"] is not None),
                              f"  name: {name_buf}█",
                              "  last pose name: " + (last_name or "(none yet)")]
                     term.render(lines)
