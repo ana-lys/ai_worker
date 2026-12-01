@@ -9,12 +9,11 @@ bright yellow) and a control panel:
                points A / B   (+ "keep hook capsules joined": cap1 end B = cap2 end A)
       pad      (flex, collision + visual) box placement as above, plus grid vertices per axis, stiffness
                [kPa], Poisson ratio, damping, mass [g] and the face pinned to the jaw.
-               The view shows the pad's outline; the real flex is built on rebuild.
+               Pads are rigid boxes in the built model.
   * jaw angle slider (preview the top jaw items moving with the jaw)
   * live coverage: % of each CAD part's surface inside the collision shapes (assets/ffw_bg2/smtm_parts/*.stl)
-  * Save (smtm_collision.json, previous file kept as .bak) / Save + rebuild + check pads (also runs
-    generate_smtm.py and the flex stability check smtm_pad_check.py) / Open sim (stepping viewer with the
-    real flex pads + wrist camera) / Revert (reload the file) / Reset this item
+  * Save (smtm_collision.json, previous file kept as .bak) / Save + rebuild (also runs
+    generate_smtm.py) / Open sim (stepping viewer + wrist camera) / Revert (reload the file) / Reset this item
 
   ../../scripts/.venv/bin/python smtm_collision_editor.py
 """
@@ -396,12 +395,7 @@ def save(rebuild=False):
         if r.returncode != 0:
             msg, color = msg + f"\nREBUILD FAILED:\n{r.stdout[-300:]}{r.stderr[-300:]}", "#b00"
         else:
-            msg += "\nrebuilt scene_smtm.xml (rigid) + scene_smtm_softpad.xml; checking the soft-pad model (3 s of simulation)..."
-            status.config(text=msg, fg=color); root.update()
-            c = subprocess.run([PY, str(HERE / "smtm_pad_check.py")], cwd=HERE, capture_output=True, text=True)
-            lines = [l for l in c.stdout.splitlines() if l.strip()]
-            msg += "\n" + "\n".join(lines[-3:])
-            color = "#070" if c.returncode == 0 else "#b00"
+            msg += "\nrebuilt scene_smtm.xml"
     status.config(text=msg, fg=color)
 
 def open_sim():
@@ -427,7 +421,7 @@ def reset_item():
     status.config(text=f"{n} reset to the values loaded at start", fg="#226")
 
 ttk.Button(btns, text="Save", command=save).pack(side="left", padx=3)
-ttk.Button(btns, text="Save + rebuild + check", command=lambda: save(True)).pack(side="left", padx=3)
+ttk.Button(btns, text="Save + rebuild", command=lambda: save(True)).pack(side="left", padx=3)
 ttk.Button(btns, text="Open sim", command=open_sim).pack(side="left", padx=3)
 ttk.Button(btns2, text="Revert (reload file)", command=revert).pack(side="left", padx=3)
 ttk.Button(btns2, text="Reset this item", command=reset_item).pack(side="left", padx=3)

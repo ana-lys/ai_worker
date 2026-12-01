@@ -323,7 +323,7 @@ add_custom_target(ffw_bg2_no_finger ALL
 
 # ...and the SG2 SMTM solver model (ik_scene:=scene_inverse_kinematic_smtm.xml) from
 # ffw_bg2_smtm.xml. ffw_bg2_smtm.xml itself comes from generate_smtm.py, which is run
-# by hand (it also rebuilds the softpad sim model). See generate_smtm_ik.py.
+# by hand. See generate_smtm_ik.py.
 add_custom_command(
     OUTPUT ${FFW_RFFW_DIR}/ffw_bg2_smtm_large_margin_no_gripper_joint.xml
            ${FFW_RFFW_DIR}/scene_inverse_kinematic_smtm.xml
