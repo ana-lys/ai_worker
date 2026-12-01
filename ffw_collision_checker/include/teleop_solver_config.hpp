@@ -43,18 +43,20 @@ inline CollisionCostConfig teleopCollisionConfig() {
   // d_safe allows (bimanual hand-overs / close grasps).
   col.pair_margins = {{"gripper_l_", "gripper_r_", 0.01}};
   col.weight_scale = 0.025;
-  // Arm fold: linear, fully projected into the EE null space (no barrier, no
-  // leak), so it only picks the elbow swivel and can never pull the gripper
-  // off target. The 2026-12-01 barrier (start d = 0.20 m, leak 0.24 m) assumed
-  // normal poses at d 0.08-0.13 m, but the live working pose is d ~0.25
-  // (elbow -86 deg; d 0.20 = only -57 deg): it blocked bringing the EE toward
-  // the chest (stopped 157 of 300 mm short in sim) and made the arm oscillate
-  // against unreachable goals. Linear projected: 26 mm short (collision band),
-  // no oscillation, same elbow hold (0.15 mm median). Barrier/leak params are
-  // still honoured if set (> 0).
+  // Arm fold: exponential barrier far out (0.5% of base weight at the live
+  // working pose d ~0.25, ~14% at 0.35, full at 0.41, x3.8 at 0.45), fully
+  // projected into the EE null space (no leak), so it only steers the elbow
+  // swivel away from extreme folds and never pulls the gripper off target.
+  // The first barrier (start 0.20, leak 0.24) assumed normal poses at d
+  // 0.08-0.13 m, but the live pose is ~0.25 (elbow -86 deg; 0.20 = -57 deg):
+  // it blocked the EE toward the chest (157 of 300 mm short in sim) and any
+  // leak made the arm oscillate against far/unreachable goals (fold pushing
+  // on the hand + Gauss-Newton task model off at large residual). This one:
+  // chest move 30 mm short (collision band), 0 back-and-forth on the
+  // unreachable-goal recording, elbow hold 0.15 mm median.
   col.arm_dist_weight = 0.005;
-  col.arm_fold_barrier_dist = 0.0;
-  col.arm_fold_barrier_scale = 0.02;
+  col.arm_fold_barrier_dist = 0.41;
+  col.arm_fold_barrier_scale = 0.03;
   col.arm_fold_leak_dist = 0.0;
   col.arm_fold_leak_scale = 0.01;
   return col;
