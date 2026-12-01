@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <numeric>
 #include <stdexcept>
 #include <future>
+
+#include "actuator_profiles.hpp"
 #include <iostream>
 
 namespace ffw_ik {
@@ -68,6 +71,7 @@ IKSolver::IKSolver(mjModel* model)
     dist_all_.resize(max_contacts);
     w_all_.resize(max_contacts);
     scratch_.reserve(max_contacts);
+    margin_scratch_.reserve(max_contacts);
 
     id_l_   = mj_name2id(m_, mjOBJ_SITE, "left_gripper_site");
     id_r_   = mj_name2id(m_, mjOBJ_SITE, "right_gripper_site");
@@ -75,6 +79,20 @@ IKSolver::IKSolver(mjModel* model)
     id_lUB_ = mj_name2id(m_, mjOBJ_SITE, "left_UB_site");
     id_rUA_ = mj_name2id(m_, mjOBJ_SITE, "right_UA_site");
     id_rUB_ = mj_name2id(m_, mjOBJ_SITE, "right_UB_site");
+
+    // Effort / motion cost data from the actuator profiles (arm joints only).
+    tau_rated_ = Eigen::VectorXd::Zero(nv_);
+    ia0_ = Eigen::VectorXd::Zero(nv_);
+    g_sec_ = Eigen::VectorXd::Zero(nv_);
+    g_fold_ = Eigen::VectorXd::Zero(nv_);
+    qfrc_scratch_.resize(nv_);
+    for (const auto &jp : ffw_actuator_profiles::kArmJointProfiles) {
+        int jid = mj_name2id(m_, mjOBJ_JOINT, std::string(jp.joint_name).c_str());
+        if (jid < 0) continue;
+        int dof = m_->jnt_dofadr[jid];
+        tau_rated_(dof) = jp.actuator->rated_torque_nm;
+        ia0_(dof) = jp.actuator->ia0_kgm2;
+    }
 
     nullspace_phase_offsets_.resize(nv_);
     nullspace_frequencies_.resize(nv_);
@@ -152,7 +170,25 @@ double IKSolver::collisionObjective(double min_dist) {
 // Contact query
 // ============================================================
 
-void IKSolver::computeContacts(mjData* d, int topk, ContactResult& out) {
+static bool bodyHasPrefix(const mjModel* m, int geom, const std::string& prefix) {
+    if (geom < 0) return false;
+    const char* name = mj_id2name(m, mjOBJ_BODY, m->geom_bodyid[geom]);
+    return name && std::strncmp(name, prefix.c_str(), prefix.size()) == 0;
+}
+
+// d_safe for one contact: the first matching pair_margins entry, else
+// collision_margin.
+static double contactMargin(const mjModel* m, const mjContact& c, const CollisionCostConfig& col) {
+    for (const PairMargin& pm : col.pair_margins) {
+        if ((bodyHasPrefix(m, c.geom1, pm.body_prefix_a) && bodyHasPrefix(m, c.geom2, pm.body_prefix_b)) ||
+            (bodyHasPrefix(m, c.geom1, pm.body_prefix_b) && bodyHasPrefix(m, c.geom2, pm.body_prefix_a)))
+            return pm.margin;
+    }
+    return col.collision_margin;
+}
+
+void IKSolver::computeContacts(mjData* d, int topk, ContactResult& out,
+                               const CollisionCostConfig* col) {
     out.total_contacts = d ? d->ncon : 0;
     out.closest.clear();
     if (!d || d->ncon <= 0 || topk <= 0) return;
@@ -161,8 +197,17 @@ void IKSolver::computeContacts(mjData* d, int topk, ContactResult& out) {
 
     scratch_.resize(d->ncon);
     std::iota(scratch_.begin(), scratch_.end(), 0);
+    margin_scratch_.assign(d->ncon, 0.0);
+    if (col) {
+        for (int i = 0; i < d->ncon; ++i)
+            margin_scratch_[i] = contactMargin(m_, d->contact[i], *col);
+    }
 
-    auto cmp = [d](int a, int b){ return d->contact[a].dist < d->contact[b].dist; };
+    // Rank by clearance (dist - d_safe) so a pair with a relaxed margin never
+    // pushes a genuinely violating contact out of the top-k.
+    auto cmp = [this, d](int a, int b){
+        return d->contact[a].dist - margin_scratch_[a] < d->contact[b].dist - margin_scratch_[b];
+    };
     std::nth_element(scratch_.begin(), scratch_.begin() + k, scratch_.end(), cmp);
     scratch_.resize(k);
     std::sort(scratch_.begin(), scratch_.end(), cmp);
@@ -173,6 +218,7 @@ void IKSolver::computeContacts(mjData* d, int topk, ContactResult& out) {
         ContactInfo info;
         info.contact_index = ci;
         info.dist   = c.dist;
+        info.margin = margin_scratch_[ci];
         info.geom1  = c.geom1;
         info.geom2  = c.geom2;
         info.body1  = (c.geom1 >= 0) ? m_->geom_bodyid[c.geom1] : -1;
@@ -287,10 +333,13 @@ StepResult IKSolver::solveStep(
     result.error = (task_weight.asDiagonal() * err_).norm();
 
     // Contact query
-    computeContacts(d, cfg.topk_contacts, result.contacts);
+    computeContacts(d, cfg.topk_contacts, result.contacts, &col);
     result.min_dist = result.contacts.closest.empty()
         ? 0.30
         : result.contacts.closest.front().dist;
+    result.min_clearance = result.contacts.closest.empty()
+        ? 0.30 - col.collision_margin
+        : result.contacts.closest.front().clearance();
 
     result.objective_ee        = eeObjective(result.error);
     result.objective_collision = collisionObjective(result.min_dist);
@@ -307,8 +356,8 @@ StepResult IKSolver::solveStep(
     if ((int)error_history.size() > cfg.ee_window)
         error_history.pop_front();
 
-    if (std::isfinite(result.min_dist)) {
-        dist_history.push_back(result.min_dist);
+    if (std::isfinite(result.min_clearance)) {
+        dist_history.push_back(result.min_clearance);
         if ((int)dist_history.size() > cfg.dist_window)
             dist_history.pop_front();
     }
@@ -322,6 +371,7 @@ StepResult IKSolver::solveStep(
         if (result.contacts.total_contacts == 0) {
             result.objective_collision = 0.1;
             result.min_dist            = col.collision_margin;
+            result.min_clearance       = 0.0;
             result.objective_total     = result.objective_ee + result.objective_collision;
             dist_stable_and_safe       = true;
         } else if ((int)dist_history.size() == cfg.dist_window) {
@@ -332,8 +382,11 @@ StepResult IKSolver::solveStep(
             for (double v : dist_history) var += (v - mean) * (v - mean);
             var /= dist_history.size();
             bool stable = var < cfg.dist_stability_thresh;
-            bool safe   = std::isfinite(result.min_dist) &&
-                          result.min_dist > col.collision_margin * cfg.dist_safe_ratio;
+            // clearance > -(1 - ratio) * d_safe  <=>  dist > d_safe * ratio
+            const double d_safe = result.contacts.closest.empty()
+                ? col.collision_margin : result.contacts.closest.front().margin;
+            bool safe   = std::isfinite(result.min_clearance) &&
+                          result.min_clearance > -(1.0 - cfg.dist_safe_ratio) * d_safe;
             dist_stable_and_safe = stable && safe;
         }
 
@@ -370,8 +423,13 @@ StepResult IKSolver::solveStep(
     // is harmless.
     mj_fullM(m_, M_.data(), d->qM);
     H_ = J_.transpose() * task_weight.asDiagonal() * J_;
-    if (cfg.inertia_weight > 0.0)
+    if (cfg.inertia_weight > 0.0) {
         H_.noalias() += cfg.inertia_weight * M_;
+        if (cfg.inertia_actuator_armature)
+            for (int i = 0; i < nv_; ++i)
+                if (ia0_(i) > 0.0)
+                    H_(i, i) += cfg.inertia_weight * (ia0_(i) - m_->dof_armature[i]);
+    }
         
     // Adaptive Damping (scale down damping as we converge to final millimeters)
     double damp_scale = std::min(1.0, result.error / std::max(1e-9, cfg.adaptive_damping_drop_thresh));
@@ -379,6 +437,43 @@ StepResult IKSolver::solveStep(
     H_.diagonal().array() += adaptive_damping;
 
     g_ = J_.transpose() * task_weight.asDiagonal() * err_;
+
+    // Unfrozen DOF mask (same name match as the velocity bounds below).
+    std::vector<char> free_dof(nv_, 1);
+    for (int i = 0; i < nv_; ++i) {
+        const char *jname = mj_id2name(m_, mjOBJ_JOINT, m_->dof_jntid[i]);
+        if (!jname) continue;
+        for (const auto &fz : cfg.frozen_joints)
+            if (std::string(jname).find(fz) != std::string::npos) { free_dof[i] = 0; break; }
+    }
+
+    // Secondary objectives accumulate in g_sec_ (optionally projected below).
+    g_sec_.setZero();
+
+    // dCost/dd of the arm-fold term (quadratic, or exponential barrier)
+    auto foldCoef = [&col](double dist) {
+        if (col.arm_fold_barrier_dist > 0.0)
+            return col.arm_dist_weight *
+                   std::exp((dist - col.arm_fold_barrier_dist) / col.arm_fold_barrier_scale);
+        return col.arm_dist_weight * dist;
+    };
+
+    // Fold gradient per arm: the EE-null-space part always applies; the
+    // EE-moving part is scaled by alpha(d) (smooth leak, 1 without projection).
+    g_fold_.setZero();
+    Eigen::VectorXd fold_leak_w = Eigen::VectorXd::Zero(nv_);  // per-DOF alpha
+    last_fold_leak_ = 0.0;
+    auto foldAdd = [&](double dist, const Eigen::VectorXd &grad_d) {
+        Eigen::VectorXd gi = foldCoef(dist) * grad_d;
+        double alpha = 0.0;
+        if (col.arm_fold_leak_dist > 0.0)
+            alpha = 1.0 / (1.0 + std::exp(-(dist - col.arm_fold_leak_dist) /
+                                          std::max(1e-6, col.arm_fold_leak_scale)));
+        last_fold_leak_ = std::max(last_fold_leak_, alpha);
+        for (int i = 0; i < nv_; ++i)
+            if (gi(i) != 0.0) fold_leak_w(i) = std::max(fold_leak_w(i), alpha);
+        g_fold_ += gi;
+    };
 
     // ── Arm-fold attractive gradient: minimise lUA↔lUB and rUA↔rUB ──────────
     {
@@ -395,8 +490,7 @@ StepResult IKSolver::solveStep(
             mj_jacSite(m_, d, jacp_lUB_.data(), nullptr, id_lUB_);
             Eigen::Map<const RowMat> Ja(jacp_lUA_.data(), 3, nv_);
             Eigen::Map<const RowMat> Jb(jacp_lUB_.data(), 3, nv_);
-            g_.noalias() += col.arm_dist_weight * dist *
-                            (n.transpose().cast<double>() * (Jb - Ja).cast<double>()).transpose();
+            foldAdd(dist, (n.transpose().cast<double>() * (Jb - Ja).cast<double>()).transpose());
         }
 
         // Right pair
@@ -410,10 +504,62 @@ StepResult IKSolver::solveStep(
             mj_jacSite(m_, d, jacp_rUB_.data(), nullptr, id_rUB_);
             Eigen::Map<const RowMat> Ja(jacp_rUA_.data(), 3, nv_);
             Eigen::Map<const RowMat> Jb(jacp_rUB_.data(), 3, nv_);
-            g_.noalias() += col.arm_dist_weight * dist *
-                            (n.transpose().cast<double>() * (Jb - Ja).cast<double>()).transpose();
+            foldAdd(dist, (n.transpose().cast<double>() * (Jb - Ja).cast<double>()).transpose());
         }
     }
+
+    // ── Gravity effort: 1/2 w sum (tau_g(q + dq) / tau_rated)^2, linearised ──
+    if (cfg.effort_weight > 0.0) {
+        Eigen::VectorXd tau0 = gravityTorque(d);
+        Eigen::MatrixXd G = Eigen::MatrixXd::Zero(nv_, nv_);  // dtau/dq
+        const double h = 1e-5;
+        for (int j = 0; j < nv_; ++j) {
+            if (!free_dof[j]) continue;
+            int qa = m_->jnt_qposadr[m_->dof_jntid[j]];
+            mjtNum q0 = d->qpos[qa];
+            d->qpos[qa] = q0 + h;
+            G.col(j) = (gravityTorque(d) - tau0) / h;
+            d->qpos[qa] = q0;
+        }
+        mj_forward(m_, d);  // restore the clean state for the rest of the step
+        Eigen::VectorXd s2 = Eigen::VectorXd::Zero(nv_);
+        for (int i = 0; i < nv_; ++i)
+            if (tau_rated_(i) > 0.0) s2(i) = 1.0 / (tau_rated_(i) * tau_rated_(i));
+        H_.noalias() += cfg.effort_weight * G.transpose() * s2.asDiagonal() * G;
+        g_sec_.noalias() += cfg.effort_weight * G.transpose() * s2.cwiseProduct(tau0);
+    }
+
+    // ── Joint change: w sum (dq_i / (range_i / 2))^2 ──
+    if (cfg.joint_change_weight > 0.0) {
+        for (int i = 0; i < nv_; ++i) {
+            int jid = m_->dof_jntid[i];
+            double half = M_PI;
+            if (m_->jnt_limited[jid])
+                half = std::max(1e-3, 0.5 * (m_->jnt_range[2 * jid + 1] - m_->jnt_range[2 * jid]));
+            H_(i, i) += cfg.joint_change_weight / (half * half);
+        }
+    }
+
+    // ── EE-task null-space projector over the unfrozen DOFs ──
+    have_N_ = false;
+    if (cfg.project_secondary) {
+        Eigen::MatrixXd Jf = J_;
+        for (int i = 0; i < nv_; ++i)
+            if (!free_dof[i]) Jf.col(i).setZero();
+        Eigen::MatrixXd JJt = Jf * Jf.transpose();
+        JJt.diagonal().array() += std::max(1e-9, cfg.projection_damping);  // damped: smooth through singularities
+        N_ = Eigen::MatrixXd::Identity(nv_, nv_) - Jf.transpose() * JJt.ldlt().solve(Jf);
+        have_N_ = true;
+        g_sec_ = N_ * g_sec_;
+        // fold: null-space part + alpha-weighted EE-moving part
+        Eigen::VectorXd gn = N_ * g_fold_;
+        g_sec_ += gn + fold_leak_w.cwiseProduct(g_fold_ - gn);
+    } else {
+        g_sec_ += g_fold_;
+    }
+    for (int i = 0; i < nv_; ++i)
+        if (!free_dof[i]) g_sec_(i) = 0.0;
+    g_.noalias() += g_sec_;
 
     // ============================================================
     // Setup Extended QP matrices (Variables + Slacks)
@@ -506,6 +652,7 @@ StepResult IKSolver::solveStep(
         // Apply velocities to gradients
         if (active_weight > 1e-9) {
             last_active_nullspace_weight_ = active_weight;
+            Eigen::VectorXd v_null = Eigen::VectorXd::Zero(nv_);
             for (int i = 0; i < nv_; ++i) {
                 double v_null_i = 0.0;
                 
@@ -542,9 +689,12 @@ StepResult IKSolver::solveStep(
                 }
                 // Add w * I to Hessian
                 H_ext_(i, i) += active_weight;
-                // Subtract w * v_null from gradient
-                g_ext_(i) -= active_weight * v_null_i;
+                v_null(i) = v_null_i;
             }
+            // Subtract w * v_null from gradient (EE-task null space only when
+            // project_secondary is on)
+            if (have_N_) v_null = N_ * v_null;
+            g_ext_.head(nv_).noalias() -= active_weight * v_null;
         }
     } else {
         last_active_nullspace_weight_ = 0.0;
@@ -596,7 +746,7 @@ StepResult IKSolver::solveStep(
     // CBF Constraints: Jdist * dq + slack >= -alpha * (dist - safe_dist)
     int n_within = 0;
     for (const ContactInfo& ci : result.contacts.closest) {
-        if (ci.dist > col.collision_margin) continue;
+        if (ci.clearance() > 0.0) continue;
         if ((int)ci.Jdist_row.size() != nv_) continue;
         if (n_within >= num_slacks) break;
 
@@ -606,7 +756,7 @@ StepResult IKSolver::solveStep(
         C_ext_(nv_ + n_within, nv_ + n_within) = 1.0; // Add slack variable
         
         // Calculate the theoretical repulsion
-        double repulsion = -col.cbf_alpha * (ci.dist - col.collision_margin);
+        double repulsion = -col.cbf_alpha * ci.clearance();
         // Cap the repulsion at 0.0. 
         // This transforms the CBF from a "violent bouncy spring" into a "solid wall".
         // It will prevent velocity TOWARD the collision, but will NEVER force the arm to move AWAY.
@@ -682,8 +832,35 @@ StepResult IKSolver::solveStep(
     // -------------------
 
     // Extract only the joint velocities (head of x) and integrate
+    last_dq_ = qp_->results.x.head(nv_);
     mj_integratePos(m_, d->qpos, qp_->results.x.head(nv_).data(), cfg.step_size);
     return result;
+}
+
+// ============================================================
+// Gravity torque / effort cost
+// ============================================================
+
+Eigen::VectorXd IKSolver::gravityTorque(mjData *d) {
+    // qfrc_bias at zero velocity = gravity torque. Save/restore qvel so a
+    // caller's data is untouched.
+    std::vector<mjtNum> qvel(d->qvel, d->qvel + nv_);
+    mju_zero(d->qvel, nv_);
+    mj_kinematics(m_, d);
+    mj_comPos(m_, d);
+    mj_rne(m_, d, 0, qfrc_scratch_.data());
+    std::copy(qvel.begin(), qvel.end(), d->qvel);
+    return Eigen::Map<const Eigen::Matrix<mjtNum, Eigen::Dynamic, 1>>(
+               qfrc_scratch_.data(), nv_).cast<double>();
+}
+
+double IKSolver::effortCost(mjData *d) {
+    Eigen::VectorXd tau = gravityTorque(d);
+    double c = 0.0;
+    for (int i = 0; i < nv_; ++i)
+        if (tau_rated_(i) > 0.0) c += 0.5 * std::pow(tau(i) / tau_rated_(i), 2);
+    mj_forward(m_, d);
+    return c;
 }
 
 // ============================================================
@@ -759,13 +936,13 @@ Eigen::VectorXd IKSolver::mapEeTwistToDq(mjData* d, const Eigen::VectorXd& ee_tw
 // ============================================================
 
 bool IKSolver::buildClearQP(mjData* d, const SolverConfig& cfg, const CollisionCostConfig& col,
-                             const ContactResult& contacts, double margin, double band,
+                             const ContactResult& contacts, double band,
                              double h, Eigen::VectorXd& dq_out) {
-    // Active set: prefix scan (contacts are ascending by dist) of contacts
-    // within the band, with a usable Jacobian row.
+    // Active set: prefix scan (contacts are ascending by clearance) of
+    // contacts within the band, with a usable Jacobian row.
     int n_active = 0;
     for (const ContactInfo& ci : contacts.closest) {
-        if (ci.dist > margin + band) break;
+        if (ci.clearance() > band) break;
         if ((int)ci.Jdist_row.size() != nv_) continue;
         ++n_active;
     }
@@ -820,14 +997,14 @@ bool IKSolver::buildClearQP(mjData* d, const SolverConfig& cfg, const CollisionC
     for (int k = 0; k < n_active; ++k) lb(nv_ + n_active + k) = 0.0;
 
     // CBF rows — same form as solveStep (599-616), but UNCAPPED: a violator
-    // (dist < margin) gets a positive lb forcing separation at
-    // cbf_alpha*(margin-dist); a near-safe band contact (margin <= dist <=
-    // margin+band) gets lb = 0, a wall that stops the push-out from trading
+    // (clearance < 0) gets a positive lb forcing separation at
+    // -cbf_alpha*clearance; a near-safe band contact (0 <= clearance <=
+    // band) gets lb = 0, a wall that stops the push-out from trading
     // one violation for another. This is the one-line difference from
     // solveStep's std::min(repulsion, 0.0) "solid wall, never force away".
     int k = 0;
     for (const ContactInfo& ci : contacts.closest) {
-        if (ci.dist > margin + band) break;
+        if (ci.clearance() > band) break;
         if ((int)ci.Jdist_row.size() != nv_) continue;
 
         Eigen::VectorXd Jdist =
@@ -836,7 +1013,7 @@ bool IKSolver::buildClearQP(mjData* d, const SolverConfig& cfg, const CollisionC
         C.block(nv_ + k, 0, 1, nv_) = Jdist.transpose();
         C(nv_ + k, nv_ + k) = 1.0;
 
-        double repulsion = -col.cbf_alpha * (ci.dist - margin);
+        double repulsion = -col.cbf_alpha * ci.clearance();
         lb(nv_ + k) = std::max(repulsion, 0.0);
         ++k;
     }
@@ -861,43 +1038,43 @@ bool IKSolver::clearToMargin(mjData* d, const SolverConfig& cfg, const Collision
     constexpr double stall_eps = 1e-4;  // min per-step improvement to not count as a plateau
     constexpr int stall_patience = 3;   // consecutive plateaued steps before early exit
 
-    double prev_dist = -std::numeric_limits<double>::infinity();
+    double prev_clear = -std::numeric_limits<double>::infinity();
     int stalled_steps = 0;
 
     for (int step = 0; step < max_steps; ++step) {
         mj_forward(m_, d);
         ContactResult all;
-        computeContacts(d, std::max(1, d->ncon), all);
+        computeContacts(d, std::max(1, d->ncon), all, &col);
 
-        double min_dist = all.closest.empty() ? 0.30 : all.closest.front().dist;
-        if (final_min_dist) *final_min_dist = min_dist;
-
-        if (all.closest.empty() || min_dist >= col.collision_margin - tol)
+        if (final_min_dist)
+            *final_min_dist = all.closest.empty() ? 0.30 : all.closest.front().dist;
+        if (all.closest.empty() || all.closest.front().clearance() >= -tol)
             return true;
+        const double min_clear = all.closest.front().clearance();
 
         // Plateau check: don't grind out the full step budget once progress
         // stalls (e.g. QP-infeasible corner) — hand back to the caller early
         // so it can fall back (interpolation toward a known-safe pose)
         // instead of burning the tick on a correction that won't converge.
-        if (min_dist - prev_dist < stall_eps) {
+        if (min_clear - prev_clear < stall_eps) {
             if (++stalled_steps >= stall_patience) return false;
         } else {
             stalled_steps = 0;
         }
-        prev_dist = min_dist;
+        prev_clear = min_clear;
 
         Eigen::VectorXd dq;
-        if (!buildClearQP(d, cfg, col, all, col.collision_margin, band, h, dq))
+        if (!buildClearQP(d, cfg, col, all, band, h, dq))
             return false;
         mj_integratePos(m_, d->qpos, dq.data(), h);
     }
 
     mj_forward(m_, d);
     ContactResult all;
-    computeContacts(d, std::max(1, d->ncon), all);
-    double min_dist = all.closest.empty() ? 0.30 : all.closest.front().dist;
-    if (final_min_dist) *final_min_dist = min_dist;
-    return all.closest.empty() || min_dist >= col.collision_margin - tol;
+    computeContacts(d, std::max(1, d->ncon), all, &col);
+    if (final_min_dist)
+        *final_min_dist = all.closest.empty() ? 0.30 : all.closest.front().dist;
+    return all.closest.empty() || all.closest.front().clearance() >= -tol;
 }
 
 // ============================================================

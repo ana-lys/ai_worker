@@ -1,0 +1,55 @@
+# One-shot IK query against the live robot state (ffw_ik_shadow_solver).
+# Seeds from the latest /joint_states and applies the primary solver's live
+# settings; never commands the robot. Poses are in the IK model world frame
+# (base_link, same frame as the teleop EE goals).
+
+bool solve_left
+geometry_msgs/Pose left_target
+bool solve_right
+geometry_msgs/Pose right_target
+# true = solve the raw targets, without the mapper's EE locks / limit boxes.
+bool skip_goal_constraints
+# 0 = node default (param max_iterations).
+int32 max_iterations
+---
+# true when the solver converged within tolerance.
+bool success
+string message
+
+# Every model joint after the solve (frozen joints keep their seed values).
+sensor_msgs/JointState solution
+
+# Goals actually solved for: the target after the mapper's constraints, or
+# the arm's current pose for an arm not requested (held in place, still free
+# to compensate for shared-lift motion, like the primary).
+geometry_msgs/Pose left_goal
+geometry_msgs/Pose right_goal
+# true when the constraints changed the requested target.
+bool left_clamped
+bool right_clamped
+
+geometry_msgs/Pose left_achieved
+geometry_msgs/Pose right_achieved
+float64 left_dist_to_goal       # m, EE position
+float64 left_rot_to_goal        # rad, EE orientation
+float64 right_dist_to_goal
+float64 right_rot_to_goal
+
+# EE path of the solve, seed pose first and final pose last, both hands on the
+# same samples. Paths longer than trajectory_samples (param, default 20) are
+# resampled to that many poses evenly spaced by cumulative EE distance
+# (|dp_left| + |dp_right| per solver step), position lerp + orientation slerp.
+geometry_msgs/Pose[] left_ee_trajectory
+geometry_msgs/Pose[] right_ee_trajectory
+
+float64 min_collision_dist
+int32 iterations
+bool stalled             # solver progress had plateaued at the last step
+# 0 = solved from the live joints; k > 0 = from restart seed k (live posture
+# with the requested arms' joints perturbed), used when the live seed did not
+# converge -- the EE trajectory then starts at that seed, not the live pose.
+int32 seed_attempt
+
+# Whether the primary's /ik_solver/live_state was available (else defaults:
+# only head frozen, both arms weighted).
+bool live_state_received

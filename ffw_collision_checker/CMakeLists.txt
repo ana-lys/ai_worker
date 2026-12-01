@@ -86,7 +86,10 @@ find_package(std_srvs REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(ffw_spacemouse_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(OpenGL REQUIRED)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_package(Eigen3 REQUIRED NO_MODULE)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GLFW REQUIRED IMPORTED_TARGET glfw3)
@@ -116,9 +119,13 @@ rosidl_generate_interfaces(${PROJECT_NAME}
     "srv/SolveCollisionNaive.srv"
     "srv/ToggleJointGroup.srv"
     "srv/SaveLoadPose.srv"
+    "srv/SolveEePose.srv"
     "msg/CollisionCheck.msg"
     "msg/CollisionDebug.msg"
+    "msg/SolverLiveState.msg"
     "msg/GoalConstraints.msg"
+    "msg/SolverDebug.msg"
+    DEPENDENCIES geometry_msgs sensor_msgs std_msgs
 )
 
 # ---------------------------------------------------------------------------
@@ -138,35 +145,6 @@ target_link_libraries(ffw_ik_solver_lib
         mujoco
 )
 
-# Common function to avoid code duplication for multiple executables
-function(setup_checker_target TARGET_NAME)
-    add_executable(${TARGET_NAME} src/${TARGET_NAME}.cpp)
-    
-    target_include_directories(${TARGET_NAME} PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-    )
-
-    ament_target_dependencies(${TARGET_NAME}
-        rclcpp
-        sensor_msgs
-        ament_index_cpp
-    )
-
-    # Link service typesupport
-    rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")
-    
-    target_link_libraries(${TARGET_NAME}
-        ${cpp_typesupport_target}
-        mujoco
-        PkgConfig::GLFW
-        OpenGL::GL
-    )
-endfunction()
-
-setup_checker_target(collision_checker)
-setup_checker_target(replay)
-
 add_executable(ffw_ik_solver_test src/ffw_ik_solver_test.cpp)
 target_include_directories(ffw_ik_solver_test PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -181,6 +159,14 @@ target_link_libraries(ffw_ik_solver_test
     PkgConfig::GLFW
     OpenGL::GL
 )
+
+# Offline replay of a recorded teleop session through IKSolver (cost-term A/B).
+add_executable(ffw_ik_replay src/ffw_ik_replay.cpp)
+target_include_directories(ffw_ik_replay PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+ament_target_dependencies(ffw_ik_replay ament_index_cpp)
+target_link_libraries(ffw_ik_replay ffw_ik_solver_lib mujoco)
 
 add_executable(ffw_ik_solver_teleop src/ffw_ik_solver_teleop.cpp)
 target_include_directories(ffw_ik_solver_teleop PUBLIC
@@ -205,6 +191,27 @@ target_link_libraries(ffw_ik_solver_teleop
 )
 rosidl_target_interfaces(ffw_ik_solver_teleop ${PROJECT_NAME} "rosidl_typesupport_cpp")
 
+# Passive second solver: one-shot EE-pose queries against the live robot
+# state, mirroring the primary's live settings. Never commands the robot.
+add_executable(ffw_ik_shadow_solver src/ffw_ik_shadow_solver.cpp)
+target_include_directories(ffw_ik_shadow_solver PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+ament_target_dependencies(ffw_ik_shadow_solver
+    rclcpp
+    sensor_msgs
+    geometry_msgs
+    ament_index_cpp
+    tf2
+    tf2_ros
+)
+target_link_libraries(ffw_ik_shadow_solver
+    ffw_ik_solver_lib
+    mujoco
+)
+rosidl_target_interfaces(ffw_ik_shadow_solver ${PROJECT_NAME} "rosidl_typesupport_cpp")
+
 add_executable(ffw_workspace_explorer src/ffw_workspace_explorer.cpp)
 target_include_directories(ffw_workspace_explorer PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -215,6 +222,20 @@ ament_target_dependencies(ffw_workspace_explorer
 )
 target_link_libraries(ffw_workspace_explorer
     ffw_ik_solver_lib
+    mujoco
+    Eigen3::Eigen
+    pthread
+)
+
+add_executable(excitation_trajectory_search src/excitation_trajectory_search.cpp)
+target_include_directories(excitation_trajectory_search PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+ament_target_dependencies(excitation_trajectory_search
+    ament_index_cpp
+)
+target_link_libraries(excitation_trajectory_search
     mujoco
     Eigen3::Eigen
     pthread
@@ -260,6 +281,63 @@ if(PROXSUITE_SHARED_LIBS)
     )
 endif()
 
+# Regenerate the IK solver's no-gripper-joint MuJoCo model from ffw_bg2.xml
+# (the hand-edited source of truth) on every build, so fixes to ffw_bg2.xml
+# can never silently drift out of sync with the model the solver actually
+# loads. See 3rd_party/robotis_ffw/generate_no_gripper_joint.py for what it
+# does and why.
+set(FFW_BG2_SRC ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/robotis_ffw/ffw_bg2.xml)
+set(FFW_BG2_NO_GRIPPER_GENERATOR
+    ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/robotis_ffw/generate_no_gripper_joint.py)
+set(FFW_BG2_NO_GRIPPER_OUT
+    ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/robotis_ffw/ffw_bg2_large_margin_no_gripper_joint.xml)
+
+add_custom_command(
+    OUTPUT ${FFW_BG2_NO_GRIPPER_OUT}
+    COMMAND ${Python3_EXECUTABLE} ${FFW_BG2_NO_GRIPPER_GENERATOR}
+    DEPENDS ${FFW_BG2_SRC} ${FFW_BG2_NO_GRIPPER_GENERATOR}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/robotis_ffw
+    COMMENT "Regenerating ffw_bg2_large_margin_no_gripper_joint.xml from ffw_bg2.xml"
+    VERBATIM
+)
+add_custom_target(ffw_bg2_no_gripper_joint ALL
+    DEPENDS ${FFW_BG2_NO_GRIPPER_OUT}
+)
+
+# ...and the no-finger variant from that (ik_scene:=scene_inverse_kinematic_no_finger.xml,
+# spacemouse_unified_teleop no_finger:=true). See generate_no_finger.py.
+set(FFW_RFFW_DIR ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/robotis_ffw)
+add_custom_command(
+    OUTPUT ${FFW_RFFW_DIR}/ffw_bg2_large_margin_no_finger.xml
+           ${FFW_RFFW_DIR}/scene_inverse_kinematic_no_finger.xml
+    COMMAND ${Python3_EXECUTABLE} ${FFW_RFFW_DIR}/generate_no_finger.py
+    DEPENDS ${FFW_BG2_NO_GRIPPER_OUT} ${FFW_RFFW_DIR}/scene_inverse_kinematic.xml
+            ${FFW_RFFW_DIR}/generate_no_finger.py
+    WORKING_DIRECTORY ${FFW_RFFW_DIR}
+    COMMENT "Regenerating the no-finger IK model"
+    VERBATIM
+)
+add_custom_target(ffw_bg2_no_finger ALL
+    DEPENDS ${FFW_RFFW_DIR}/ffw_bg2_large_margin_no_finger.xml
+)
+
+# ...and the SG2 SMTM solver model (ik_scene:=scene_inverse_kinematic_smtm.xml) from
+# ffw_bg2_smtm.xml. ffw_bg2_smtm.xml itself comes from generate_smtm.py, which is run
+# by hand (it also rebuilds the softpad sim model). See generate_smtm_ik.py.
+add_custom_command(
+    OUTPUT ${FFW_RFFW_DIR}/ffw_bg2_smtm_large_margin_no_gripper_joint.xml
+           ${FFW_RFFW_DIR}/scene_inverse_kinematic_smtm.xml
+    COMMAND ${Python3_EXECUTABLE} ${FFW_RFFW_DIR}/generate_smtm_ik.py
+    DEPENDS ${FFW_RFFW_DIR}/ffw_bg2_smtm.xml ${FFW_RFFW_DIR}/scene_inverse_kinematic.xml
+            ${FFW_RFFW_DIR}/generate_smtm_ik.py
+    WORKING_DIRECTORY ${FFW_RFFW_DIR}
+    COMMENT "Regenerating the SG2 SMTM IK model"
+    VERBATIM
+)
+add_custom_target(ffw_bg2_smtm_ik ALL
+    DEPENDS ${FFW_RFFW_DIR}/ffw_bg2_smtm_large_margin_no_gripper_joint.xml
+)
+
 # Install 3rd party resources (XMLs, models)
 install(DIRECTORY 3rd_party/robotis_ffw
     DESTINATION share/${PROJECT_NAME}/3rd_party
@@ -290,16 +368,12 @@ install(TARGETS ffw_ik_solver_lib
 )
 
 # Install built binaries
-install(TARGETS collision_checker replay ffw_ik_solver_test ffw_ik_solver_teleop dependency_versions_example ffw_workspace_explorer
+install(TARGETS ffw_ik_solver_test ffw_ik_replay ffw_ik_solver_teleop ffw_ik_shadow_solver dependency_versions_example ffw_workspace_explorer excitation_trajectory_search
     DESTINATION lib/${PROJECT_NAME}
 )
 
 # Set RPATH so binaries can find libmujoco.so in the workspace 'lib' folder
-set_target_properties(collision_checker replay PROPERTIES
-    INSTALL_RPATH "$ORIGIN/../../lib:$ORIGIN/.."
-)
-
-set_target_properties(ffw_ik_solver_test ffw_ik_solver_teleop dependency_versions_example ffw_workspace_explorer PROPERTIES
+set_target_properties(ffw_ik_solver_test ffw_ik_solver_teleop ffw_ik_shadow_solver dependency_versions_example ffw_workspace_explorer excitation_trajectory_search PROPERTIES
     INSTALL_RPATH "$ORIGIN/../../lib:$ORIGIN/.."
 )
 

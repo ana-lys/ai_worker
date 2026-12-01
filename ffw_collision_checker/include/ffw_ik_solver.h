@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -82,10 +83,44 @@ struct SolverConfig {
 
   // Joints to freeze during IK (e.g. head, neck)
   std::vector<std::string> frozen_joints = {"head"};
+
+  // ---- Effort / motion costs (all off by default = previous behaviour) ----
+  // Gravity effort: effort_weight * 1/2 sum_i (tau_g,i(q+dq) / tau_rated,i)^2
+  // over the 14 arm joints (actuator_profiles.hpp rated torques), linearised
+  // with dtau_g/dq by finite differences. Pulls toward low holding-torque
+  // postures.
+  double effort_weight = 0.0;
+  // inertia_weight * M uses the MJCF armature (a 0.5 placeholder on every
+  // joint); true swaps it for the actuators' reflected rotor inertia
+  // (gear^2 * J_rotor: 1.69 / 0.85 / 1.25 kg m^2 for joints 1-3 / 4-6 / 7).
+  bool inertia_actuator_armature = false;
+  // Joint change: joint_change_weight * sum_i (dq_i / (range_i / 2))^2 —
+  // per-step joint motion normalised by each joint's half range (unlimited
+  // joints use pi).
+  double joint_change_weight = 0.0;
+  // Project the secondary gradients (arm-fold attractor, gravity effort,
+  // manipulability null space) through N = I - J^+ J of the EE task over the
+  // unfrozen DOFs, so they can only move the arm in ways that leave the EE
+  // pose unchanged and never leave a steady-state EE error.
+  bool project_secondary = false;
+  // Damping (lambda^2) of the projector's pseudo-inverse. Larger = smoother
+  // through singularities (straight elbow), slightly less exact elsewhere.
+  double projection_damping = 1e-4;
+};
+
+// d_safe override for contacts between two specific body groups, matched by
+// body-name prefix in either order (e.g. left gripper <-> right gripper).
+struct PairMargin {
+  std::string body_prefix_a;
+  std::string body_prefix_b;
+  double margin;
 };
 
 struct CollisionCostConfig {
   double collision_margin = 0.155; // Used as d_safe
+  // Per-pair d_safe overrides; the first matching entry wins, every other
+  // contact uses collision_margin.
+  std::vector<PairMargin> pair_margins;
   double cbf_alpha = 0.5; // How aggressively to enforce the safe margin
   double slack_penalty =
       1e6; // Massive penalty for getting too close (infeasibility fallback)
@@ -95,6 +130,20 @@ struct CollisionCostConfig {
   double epsilon = 1e-1;
 
   double arm_dist_weight = 0.025;
+  // Arm-fold barrier (0 = off: classic quadratic 1/2 w d^2 on the UA<->UB
+  // distance d). > 0: exponential barrier w s exp((d - d0) / s) with
+  // d0 = arm_fold_barrier_dist, s = arm_fold_barrier_scale -- ~zero force in
+  // the natural range (d well below d0), w at d = d0, growing e-fold every s.
+  double arm_fold_barrier_dist = 0.0;
+  double arm_fold_barrier_scale = 0.02;
+  // Smooth projection leak for the arm-fold term (used with
+  // SolverConfig::project_secondary). The fold gradient is split into its
+  // EE-null-space part (always kept) and its EE-moving part, which is let
+  // through with alpha(d) = sigmoid((d - leak_dist) / leak_scale): ~0 in
+  // normal poses (gripper exact), ramping in only for extreme folds so the
+  // barrier may then pull the gripper to protect the arm. 0 = never leak.
+  double arm_fold_leak_dist = 0.0;
+  double arm_fold_leak_scale = 0.01;
 };
 
 // ============================================================
@@ -104,12 +153,16 @@ struct CollisionCostConfig {
 struct ContactInfo {
   int contact_index = -1;
   double dist = std::numeric_limits<double>::infinity();
+  double margin = 0.0; // d_safe for this pair (0 when queried without a config)
   int geom1 = -1, geom2 = -1;
   int body1 = -1, body2 = -1;
   Eigen::Vector3d normal = Eigen::Vector3d::Zero();
   Eigen::Vector3d p1 = Eigen::Vector3d::Zero();
   Eigen::Vector3d p2 = Eigen::Vector3d::Zero();
   std::vector<mjtNum> Jdist_row;
+
+  // Signed distance past this pair's d_safe; < 0 means inside the margin.
+  double clearance() const { return dist - margin; }
 };
 
 struct ContactResult {
@@ -123,6 +176,7 @@ struct StepResult {
   double objective_collision = 0.0;
   double objective_total = 0.0;
   double min_dist = std::numeric_limits<double>::quiet_NaN();
+  double min_clearance = std::numeric_limits<double>::quiet_NaN();
   bool converged = false;
   bool early_converged = false;
   bool stalled = false;
@@ -177,8 +231,12 @@ public:
   static double eeObjective(double error);
   static double collisionObjective(double min_dist);
 
-  // Contact query
-  void computeContacts(mjData *d, int topk, ContactResult &out);
+  // Contact query. With col, each contact gets its pair's d_safe in
+  // ContactInfo::margin and results are ascending by clearance (most
+  // violating first); without col, margin = 0 and results are ascending by
+  // raw dist.
+  void computeContacts(mjData *d, int topk, ContactResult &out,
+                       const CollisionCostConfig *col = nullptr);
 
   // Pretty-print one step to stdout
   void printStep(int step, const StepResult &r) const;
@@ -213,15 +271,16 @@ public:
   // ("goal-from-correction" solve, function B). From the current
   // d->qpos, iteratively integrates a push-out least-norm QP (no EE
   // task, no nullspace, no arm-fold attractor) driving every contact
-  // to >= col.collision_margin, and STOPS as soon as all-contact
-  // min_dist >= margin - tol, or a step-to-step improvement plateau
+  // to >= its pair's d_safe (collision_margin or a pair_margins
+  // override), and STOPS as soon as every clearance >= -tol, or a step-to-step improvement plateau
   // is detected, or max_steps is hit — it never chases equilibrium.
   // Mutates d->qpos (mj_forward + mj_integratePos) regardless of the
   // return value: a false return still leaves d at whatever partial
   // progress was made, for the caller to use (e.g. an interpolation
   // fallback against a known-safe pose).
-  // Returns true iff a safe pose (min_dist >= margin - tol) was
-  // reached; *final_min_dist = clearance of the pose it leaves d in.
+  // Returns true iff a safe pose (every clearance >= -tol) was
+  // reached; *final_min_dist = dist of the most-violating contact of the
+  // pose it leaves d in.
   // ----------------------------------------------------------
   bool clearToMargin(mjData *d, const SolverConfig &cfg,
                      const CollisionCostConfig &col, int max_steps = 50,
@@ -257,6 +316,7 @@ private:
   std::vector<mjtNum> jacp_lUA_, jacp_lUB_, jacp_rUA_, jacp_rUB_;
   // Contact index scratch (avoids per-step allocation in computeContacts)
   std::vector<int> scratch_;
+  std::vector<double> margin_scratch_; // per-contact d_safe, indexed like d->contact
 
   // Expanded Eigen workspace for Slack variables (nv + topk_contacts)
   Eigen::MatrixXd H_ext_;
@@ -280,10 +340,10 @@ private:
 
   // f2 support: builds and solves a function-local (never the warm-started
   // member qp_) least-norm push-out QP for one clearToMargin step.
-  // contacts must be ALL contacts (ascending by dist), not just top-k.
+  // contacts must be ALL contacts (ascending by clearance), not just top-k.
   bool buildClearQP(mjData *d, const SolverConfig &cfg,
                     const CollisionCostConfig &col,
-                    const ContactResult &contacts, double margin, double band,
+                    const ContactResult &contacts, double band,
                     double h, Eigen::VectorXd &dq_out);
 
   // Dynamic Null-Space Injection State
@@ -295,6 +355,26 @@ private:
   // Interleaved Manipulability Gradient State
   Eigen::VectorXd manipulability_grad_;
   int manipulability_idx_ = 0;
+
+  // Effort / motion cost data (per DOF; 0 rated torque = not an arm joint)
+  Eigen::VectorXd tau_rated_;   // actuator rated torque (N m)
+  Eigen::VectorXd ia0_;         // reflected rotor inertia (kg m^2)
+  Eigen::VectorXd last_dq_;     // last QP joint velocity (for /ik_solver/debug)
+  Eigen::VectorXd g_sec_;       // secondary-objective gradient
+  Eigen::VectorXd g_fold_;      // arm-fold gradient (projected with leak)
+  double last_fold_leak_ = 0.0; // max alpha(d) over both arms, last step
+public:
+  double getLastFoldLeak() const { return last_fold_leak_; }
+  const Eigen::VectorXd &getLastDq() const { return last_dq_; }
+private:
+  Eigen::MatrixXd N_;           // EE-task null-space projector (nv x nv)
+  bool have_N_ = false;
+  std::vector<mjtNum> qfrc_scratch_;
+  Eigen::VectorXd gravityTorque(mjData *d);  // qfrc_bias at qvel = 0
+
+public:
+  // Gravity effort cost 1/2 sum (tau_g / tau_rated)^2 at d's current pose.
+  double effortCost(mjData *d);
 
 public:
   double getLastActiveNullSpaceWeight() const {

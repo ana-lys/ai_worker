@@ -12,8 +12,10 @@
 //
 
 #include "ffw_ik_solver.h"
+#include "teleop_solver_config.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <iomanip>
 #include <chrono>
 #include <cmath>
@@ -43,8 +45,11 @@
 #include "ffw_collision_checker/srv/toggle_joint_group.hpp"
 #include "ffw_collision_checker/srv/save_load_pose.hpp"
 #include "ffw_collision_checker/msg/collision_debug.hpp"
+#include "ffw_collision_checker/msg/solver_live_state.hpp"
+#include "ffw_collision_checker/msg/solver_debug.hpp"
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <map>
 #include <trajectory_msgs/msg/joint_trajectory_point.hpp>
@@ -52,6 +57,16 @@
 // ============================================================
 // Minimal GLFW / MuJoCo viewer
 // ============================================================
+
+// Viewer dropdown menu (a click-only subset of ik_solver_cli.py). Pages are
+// rebuilt from live state every frame by the provider set in main().
+struct MenuItem {
+  std::string label;
+  int state = 0;                      // 0 neutral, 1 free/unlocked (green), 2 locked (red)
+  std::string go;                     // non-empty: open this page
+  std::function<std::string()> act;   // run on click; returns a status message
+};
+using MenuProvider = std::function<std::vector<MenuItem>(const std::string &page)>;
 
 class SimpleViewer {
 public:
@@ -87,6 +102,35 @@ public:
     cam_top_.lookat[0] = 0.75;
     cam_top_.lookat[1] = 0.0;
     cam_top_.lookat[2] = 0.65;
+
+    cam_home_ = cam_;
+    cam_top_home_ = cam_top_;
+
+    // Mouse control of both views (MuJoCo simulate conventions), applied to
+    // the half the cursor was over when the button went down:
+    //   left drag = rotate, right drag = pan, middle drag / wheel = zoom,
+    //   shift = horizontal variant, Backspace = reset both views.
+    glfwSetWindowUserPointer(window_, this);
+    glfwSetMouseButtonCallback(window_, [](GLFWwindow *w, int button, int action, int) {
+      static_cast<SimpleViewer *>(glfwGetWindowUserPointer(w))->onMouseButton(button, action);
+    });
+    glfwSetCursorPosCallback(window_, [](GLFWwindow *w, double x, double y) {
+      static_cast<SimpleViewer *>(glfwGetWindowUserPointer(w))->onCursor(x, y);
+    });
+    glfwSetScrollCallback(window_, [](GLFWwindow *w, double, double dy) {
+      static_cast<SimpleViewer *>(glfwGetWindowUserPointer(w))->onScroll(dy);
+    });
+    glfwSetKeyCallback(window_, [](GLFWwindow *w, int key, int, int act, int) {
+      auto *v = static_cast<SimpleViewer *>(glfwGetWindowUserPointer(w));
+      if (act == GLFW_PRESS && key == GLFW_KEY_ESCAPE && v->menu_open_) {
+        v->menu_open_ = false;
+        return;
+      }
+      if (act == GLFW_PRESS && key == GLFW_KEY_BACKSPACE) {
+        v->cam_ = v->cam_home_;
+        v->cam_top_ = v->cam_top_home_;
+      }
+    });
 
     mjv_defaultOption(&opt_);
     mjv_defaultScene(&scn_);
@@ -167,6 +211,128 @@ public:
         mjv_initGeom(g2, mjGEOM_SPHERE, size, p2, mat, rgba);
         g2->category = mjCAT_DECOR;
     }
+
+    // 4. Wall force arrows (right_wall scene): on the wall surface, pointing
+    // into the wall, length 3 cm/N (min 2 cm so a touch is visible, max 40 cm).
+    for (const WallForce *wf : {&wall_l_, &wall_r_}) {
+      if (!wf->active || scn_.ngeom + 1 > scn_.maxgeom) continue;
+      const double len = std::clamp(0.03 * wf->force_n, 0.02, 0.40);
+      const Eigen::Vector3d tip = wf->at + len * wf->dir;
+      const mjtNum from[3] = {wf->at.x(), wf->at.y(), wf->at.z()};
+      const mjtNum to[3] = {tip.x(), tip.y(), tip.z()};
+      const float rgba[4] = {1.0f, 0.85f, 0.0f, 1.0f};
+      mjvGeom *g = &scn_.geoms[scn_.ngeom++];
+      mjv_initGeom(g, mjGEOM_ARROW, nullptr, nullptr, nullptr, rgba);
+      mjv_connector(g, mjGEOM_ARROW, 0.012, from, to);
+      g->category = mjCAT_DECOR;
+    }
+  }
+
+  struct WallForce {
+    bool active = false;        // arm within d_safe + band of the wall
+    Eigen::Vector3d at = Eigen::Vector3d::Zero();   // closest point on the wall
+    Eigen::Vector3d dir = Eigen::Vector3d::Zero();  // unit, arm -> into wall
+    double force_n = 0.0;
+    double dist = 0.0;          // arm-to-wall distance (m)
+  };
+
+  void setWallForces(bool has_wall, const WallForce &l, const WallForce &r,
+                     double k) {
+    has_wall_ = has_wall;
+    wall_l_ = l;
+    wall_r_ = r;
+    wall_k_ = k;
+  }
+
+  // Camera under the cursor: the window is split top (cam_top_) / bottom (cam_).
+  mjvCamera *camAt(double y) {
+    int w = 0, h = 0;
+    glfwGetWindowSize(window_, &w, &h);
+    return (y < h / 2.0) ? &cam_top_ : &cam_;
+  }
+
+  void setMenuProvider(MenuProvider p) { menu_provider_ = std::move(p); }
+
+  // Window (cursor) coords -> framebuffer pixel coords, origin bottom-left.
+  void cursorToFb(double x, double y, double &fx, double &fy) {
+    int w = 1, h = 1, fw = 1, fh = 1;
+    glfwGetWindowSize(window_, &w, &h);
+    glfwGetFramebufferSize(window_, &fw, &fh);
+    fx = x * fw / std::max(1, w);
+    fy = (h - y) * fh / std::max(1, h);
+  }
+  static bool inRect(const mjrRect &r, double x, double y) {
+    return x >= r.left && x < r.left + r.width && y >= r.bottom && y < r.bottom + r.height;
+  }
+
+  // Returns true when the click belonged to the menu (so no camera drag).
+  bool menuClick(double cx, double cy) {
+    double x, y;
+    cursorToFb(cx, cy, x, y);
+    if (inRect(menu_button_rect_, x, y)) {
+      menu_open_ = !menu_open_;
+      menu_page_ = "root";
+      return true;
+    }
+    if (!menu_open_) return false;
+    for (size_t i = 0; i < menu_rects_.size(); ++i) {
+      if (!inRect(menu_rects_[i], x, y) || i >= menu_items_.size()) continue;
+      const MenuItem &it = menu_items_[i];
+      if (!it.go.empty()) {
+        menu_page_ = it.go;
+      } else if (it.act) {
+        menu_status_ = it.act();
+        menu_status_until_ = glfwGetTime() + 4.0;
+      }
+      return true;
+    }
+    menu_open_ = false;  // click outside closes the menu
+    return true;
+  }
+
+  void onMouseButton(int button, int action) {
+    if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
+      double cx, cy;
+      glfwGetCursorPos(window_, &cx, &cy);
+      if (menuClick(cx, cy)) {
+        btn_left_ = btn_right_ = btn_middle_ = false;
+        drag_cam_ = nullptr;
+        return;
+      }
+    }
+    btn_left_ = glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    btn_right_ = glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    btn_middle_ = glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
+    glfwGetCursorPos(window_, &last_x_, &last_y_);
+    if (btn_left_ || btn_right_ || btn_middle_)
+      drag_cam_ = camAt(last_y_);  // keep the view under the press for the whole drag
+  }
+
+  void onCursor(double x, double y) {
+    double dx = x - last_x_, dy = y - last_y_;
+    last_x_ = x;
+    last_y_ = y;
+    if (!(btn_left_ || btn_right_ || btn_middle_) || !drag_cam_)
+      return;
+    int w = 0, h = 0;
+    glfwGetWindowSize(window_, &w, &h);
+    double vh = std::max(1, h / 2);  // each view is half the window tall
+    bool shift = glfwGetKey(window_, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                 glfwGetKey(window_, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+    mjtMouse action;
+    if (btn_right_)
+      action = shift ? mjMOUSE_MOVE_H : mjMOUSE_MOVE_V;
+    else if (btn_left_)
+      action = shift ? mjMOUSE_ROTATE_H : mjMOUSE_ROTATE_V;
+    else
+      action = mjMOUSE_ZOOM;
+    mjv_moveCamera(m_, action, dx / vh, dy / vh, &scn_, drag_cam_);
+  }
+
+  void onScroll(double dy) {
+    double x = 0, y = 0;
+    glfwGetCursorPos(window_, &x, &y);
+    mjv_moveCamera(m_, mjMOUSE_ZOOM, 0, -0.05 * dy, &scn_, camAt(y));
   }
 
   bool render(mjData *d) {
@@ -239,8 +405,54 @@ public:
       mjr_overlay(mjFONT_BIG, mjGRID_TOPRIGHT, vp_full, text_r, nullptr, &con_);
     }
 
+    if (has_wall_) {
+      char wall_txt[256];
+      auto fmt = [](const WallForce &w, char *buf, size_t n) {
+        if (w.active) snprintf(buf, n, "%5.1f N (%3.0f mm)", w.force_n, 1000.0 * w.dist);
+        else snprintf(buf, n, "   --");
+      };
+      char sl[64], sr[64];
+      fmt(wall_l_, sl, sizeof(sl));
+      fmt(wall_r_, sr, sizeof(sr));
+      snprintf(wall_txt, sizeof(wall_txt),
+               "WALL FORCE (K=%.0f N/m)\nL: %s\nR: %s", wall_k_, sl, sr);
+      mjr_overlay(mjFONT_BIG, mjGRID_BOTTOMRIGHT, vp_full, wall_txt, nullptr, &con_);
+    }
+
+    drawMenu(vp_full);
     glfwSwapBuffers(window_);
     return true;
+  }
+
+  void drawMenu(const mjrRect &vp) {
+    if (!menu_provider_) return;
+    const int rowh = con_.charHeight + 12;
+    const int width = std::min(vp.width - 20, 34 * con_.charHeight / 2 + 40);
+    const int left = (vp.width - width) / 2;
+    int top = vp.height - 8;  // pixels from the bottom edge
+    menu_button_rect_ = {left, top - rowh, width, rowh};
+    mjr_label(menu_button_rect_, mjFONT_NORMAL, menu_open_ ? "IK menu  ^" : "IK menu  v",
+              0.12f, 0.16f, 0.22f, 0.92f, 1.f, 1.f, 1.f, &con_);
+    top -= rowh + 2;
+    menu_rects_.clear();
+    menu_items_.clear();
+    if (menu_open_) {
+      menu_items_ = menu_provider_(menu_page_);
+      if (menu_page_ != "root") menu_items_.insert(menu_items_.begin(), MenuItem{"<  Back", 0, "root", nullptr});
+      for (const auto &it : menu_items_) {
+        mjrRect r{left, top - rowh, width, rowh};
+        float br = 0.20f, bg = 0.22f, bb = 0.26f;            // neutral
+        if (it.state == 1) { br = 0.10f; bg = 0.38f; bb = 0.20f; }  // free / unlocked
+        if (it.state == 2) { br = 0.50f; bg = 0.12f; bb = 0.10f; }  // locked
+        mjr_label(r, mjFONT_NORMAL, it.label.c_str(), br, bg, bb, 0.92f, 1.f, 1.f, 1.f, &con_);
+        menu_rects_.push_back(r);
+        top -= rowh + 1;
+      }
+    }
+    if (!menu_status_.empty() && glfwGetTime() < menu_status_until_) {
+      mjrRect r{left, top - rowh, width, rowh};
+      mjr_label(r, mjFONT_NORMAL, menu_status_.c_str(), 0.f, 0.f, 0.f, 0.75f, 1.f, 0.9f, 0.4f, &con_);
+    }
   }
 
   void drawAxes(const Eigen::Isometry3d &pose, float alpha) {
@@ -329,6 +541,19 @@ private:
   GLFWwindow *window_ = nullptr;
   mjvCamera cam_;
   mjvCamera cam_top_;
+  mjvCamera cam_home_;
+  mjvCamera cam_top_home_;
+  mjvCamera *drag_cam_ = nullptr;
+  MenuProvider menu_provider_;
+  bool menu_open_ = false;
+  std::string menu_page_ = "root";
+  std::vector<MenuItem> menu_items_;
+  std::vector<mjrRect> menu_rects_;
+  mjrRect menu_button_rect_{0, 0, 0, 0};
+  std::string menu_status_;
+  double menu_status_until_ = 0.0;
+  bool btn_left_ = false, btn_right_ = false, btn_middle_ = false;
+  double last_x_ = 0.0, last_y_ = 0.0;
   mjvOption opt_;
   mjvScene scn_;
   mjrContext con_;
@@ -346,6 +571,9 @@ private:
   double real_err_r_ = std::numeric_limits<double>::quiet_NaN();
   bool real_valid_l_ = false;
   bool real_valid_r_ = false;
+  bool has_wall_ = false;
+  WallForce wall_l_, wall_r_;
+  double wall_k_ = 0.0;
 };
 
 struct PoseState {
@@ -433,7 +661,14 @@ public:
     this->declare_parameter<bool>("left_arm_enabled", true);
     this->declare_parameter<bool>("right_arm_enabled", true);
     this->declare_parameter<bool>("lift_enabled", true);
+    // Optional per-joint hard locks at startup (exact joint names, e.g.
+    // ["arm_l_joint3"]). Hard-locked joints get zero velocity bounds in the
+    // QP, so the solver works around them. Toggle live via /teleop_locks.
+    this->declare_parameter<std::vector<std::string>>("hard_locked_joints", std::vector<std::string>{});
     this->declare_parameter<bool>("collision_debug", true);
+    // right_wall scene only: virtual wall-force stiffness (N/m) applied to the
+    // leash residual (clipped target - achieved EE) along the wall normal.
+    this->declare_parameter<double>("wall_force_k", 1000.0);
     // §10 slow->fast debug: print target_l/achieved/error each 0.2s during quest
     this->declare_parameter<bool>("quest_debug_solver", false);
     // Idle-sleep debug: log ee_settled wake/sleep transitions and the
@@ -477,7 +712,32 @@ public:
     // joint_trajectory_controller/dynamixel) becomes the next suspect.
     this->declare_parameter<double>("clip_leash_max_dist_m", 0.01);
     this->declare_parameter<double>("clip_leash_max_angle_rad", 0.1);
+    // Collision safety-distance scale: every d_safe (teleopCollisionConfig's
+    // global collision_margin and each pair margin) is multiplied by this,
+    // clamped to [0.2, 1.0]. 1.0 = the configured distances (global 10 cm,
+    // left/right grippers 1 cm); default 0.5 (5 cm / 5 mm); 0.2 lets links
+    // come 5x closer. The barrier stays a hard wall. Live-settable.
+    this->declare_parameter<double>("collision_scale", 0.5);
+    // Adaptive step size (OFF by default = the fixed solver_cfg.step_size, 0.2): the
+    // fraction of the way toward the target taken per tick, from the target's
+    // distance to the achieved pose -- step_near at/below step_near_m (and
+    // step_rot_near_rad), the config step_size at/above step_far_m (and
+    // step_rot_far_rad), linear between; the smaller of the position and rotation
+    // values wins. Small streamed goal increments (scripted pushes, RL deltas) are
+    // then followed within ~1 tick instead of through a ~step_size low-pass; big
+    // jumps keep today's smooth approach. Joint velocity limits and the collision
+    // CBF still bound every step.
+    this->declare_parameter<bool>("adaptive_step", false);
+    this->declare_parameter<double>("step_near", 1.0);
+    this->declare_parameter<double>("step_near_m", 0.002);
+    this->declare_parameter<double>("step_far_m", 0.02);
+    this->declare_parameter<double>("step_rot_near_rad", 0.035);
+    this->declare_parameter<double>("step_rot_far_rad", 0.35);
 
+    // MuJoCo scene in 3rd_party/robotis_ffw/ that the solver and its viewer
+    // load. scene_inverse_kinematic_no_finger.xml = the same model without the
+    // 8 RH-P12-RN-A finger bodies (generate_no_finger.py); margins unchanged.
+    this->declare_parameter<std::string>("ik_scene", "scene_inverse_kinematic.xml");
     this->declare_parameter<std::string>("robot_model", "bg2");
     robot_model_ = this->get_parameter("robot_model").as_string();
 
@@ -504,8 +764,22 @@ public:
     ee_wake_pos_threshold_m_ = this->get_parameter("ee_wake_pos_threshold_m").as_double();
     ee_wake_rot_threshold_rad_ = this->get_parameter("ee_wake_rot_threshold_rad").as_double();
     disable_idle_sleep_ = this->get_parameter("disable_idle_sleep").as_bool();
+    const std::vector<std::string> hard_locked_joints =
+        this->get_parameter("hard_locked_joints").as_string_array();
+    for (const auto &jname : hard_locked_joints) {
+      if (!jname.empty() && std::find(frozen_joints_.begin(), frozen_joints_.end(), jname) == frozen_joints_.end()) {
+        frozen_joints_.push_back(jname);
+      }
+    }
     clip_leash_max_dist_m_ = this->get_parameter("clip_leash_max_dist_m").as_double();
     clip_leash_max_angle_rad_ = this->get_parameter("clip_leash_max_angle_rad").as_double();
+    collision_scale_ = std::clamp(this->get_parameter("collision_scale").as_double(), 0.2, 1.0);
+    adaptive_step_ = this->get_parameter("adaptive_step").as_bool();
+    step_near_ = this->get_parameter("step_near").as_double();
+    step_near_m_ = this->get_parameter("step_near_m").as_double();
+    step_far_m_ = this->get_parameter("step_far_m").as_double();
+    step_rot_near_rad_ = this->get_parameter("step_rot_near_rad").as_double();
+    step_rot_far_rad_ = this->get_parameter("step_rot_far_rad").as_double();
 
     parameter_callback_handle_ = this->add_on_set_parameters_callback(
         [this](const std::vector<rclcpp::Parameter> &parameters) {
@@ -557,9 +831,25 @@ public:
             } else if (param.get_name() == "clip_leash_max_dist_m") {
               clip_leash_max_dist_m_ = param.as_double();
               RCLCPP_INFO(this->get_logger(), "clip_leash_max_dist_m set to %.4f", clip_leash_max_dist_m_);
+            } else if (param.get_name() == "collision_scale") {
+              collision_scale_ = std::clamp(param.as_double(), 0.2, 1.0);
+              RCLCPP_INFO(this->get_logger(), "collision_scale set to %.2f (d_safe x %.2f)",
+                          collision_scale_.load(), collision_scale_.load());
             } else if (param.get_name() == "clip_leash_max_angle_rad") {
               clip_leash_max_angle_rad_ = param.as_double();
               RCLCPP_INFO(this->get_logger(), "clip_leash_max_angle_rad set to %.4f", clip_leash_max_angle_rad_);
+            } else if (param.get_name() == "adaptive_step") {
+              adaptive_step_ = param.as_bool();
+            } else if (param.get_name() == "step_near") {
+              step_near_ = param.as_double();
+            } else if (param.get_name() == "step_near_m") {
+              step_near_m_ = param.as_double();
+            } else if (param.get_name() == "step_far_m") {
+              step_far_m_ = param.as_double();
+            } else if (param.get_name() == "step_rot_near_rad") {
+              step_rot_near_rad_ = param.as_double();
+            } else if (param.get_name() == "step_rot_far_rad") {
+              step_rot_far_rad_ = param.as_double();
             }
           }
           return result;
@@ -597,9 +887,30 @@ public:
     real_ee_error_pub_r_ = this->create_publisher<std_msgs::msg::Float32>(
         "/ik_solver/real_ee_error_r", 10);
 
+    // Effective live solver settings for ffw_ik_shadow_solver. Latched so a
+    // late-starting shadow gets the current state; republished on change.
+    debug_pub_ = this->create_publisher<ffw_collision_checker::msg::SolverDebug>("/ik_solver/debug", 100);
+    live_state_pub_ = this->create_publisher<ffw_collision_checker::msg::SolverLiveState>(
+        "/ik_solver/live_state", rclcpp::QoS(1).reliable().transient_local());
+    live_state_timer_ = this->create_wall_timer(
+        std::chrono::milliseconds(100), [this]() {
+          ffw_collision_checker::msg::SolverLiveState msg;
+          msg.frozen_joints = get_frozen_joints();
+          msg.left_weight_scale = is_left_arm_enabled() ? 1.0 : 0.0;
+          msg.right_weight_scale = is_right_arm_enabled() ? 1.0 : 0.0;
+          if (live_state_published_ && msg == last_live_state_) return;
+          live_state_pub_->publish(msg);
+          last_live_state_ = msg;
+          live_state_published_ = true;
+        });
+
     // If hardware_mode=false, base teleop is disabled, so there's no mode
     // switch. Default to ARM.
     current_mode_ = hardware_mode_ ? "BASE" : "ARM";
+
+    // Same topics ik_solver_cli.py publishes on (used by the viewer menu).
+    ee_lock_pub_ = this->create_publisher<std_msgs::msg::String>("/ik_solver/ee_lock", 10);
+    limit_profile_pub_ = this->create_publisher<std_msgs::msg::String>("/teleop/limit_profile", 10);
 
     toggle_group_srv_ = this->create_service<ffw_collision_checker::srv::ToggleJointGroup>(
         "/ik_solver/toggle_joint_group",
@@ -836,26 +1147,19 @@ public:
         this->create_publisher<trajectory_msgs::msg::JointTrajectory>(
             "/leader/joystick_controller_left/joint_trajectory", 10);
 
+    // Comma-separated joint names; each one toggles a hard lock (frozen in
+    // the QP: zero velocity bounds, so the other joints compensate).
     locks_sub_ = this->create_subscription<std_msgs::msg::String>(
         "/teleop_locks", 10, [this](const std_msgs::msg::String::SharedPtr msg) {
-          std::lock_guard<std::mutex> lock(pose_mutex_);
           std::stringstream ss(msg->data);
           std::string item;
           while (std::getline(ss, item, ',')) {
             item.erase(item.begin(), std::find_if(item.begin(), item.end(), [](unsigned char ch) { return !std::isspace(ch); }));
             item.erase(std::find_if(item.rbegin(), item.rend(), [](unsigned char ch) { return !std::isspace(ch); }).base(), item.end());
             if (item.empty()) continue;
-            // Toggle soft lock: add if not present, remove if present
-            auto it = std::find(soft_locked_joints_.begin(), soft_locked_joints_.end(), item);
-            if (it != soft_locked_joints_.end()) {
-              soft_locked_joints_.erase(it);
-            } else {
-              soft_locked_joints_.push_back(item);
-            }
+            toggle_frozen_joint(item);
           }
-          // Capture center positions on next apply_soft_joint_locks call
-          soft_lock_capture_pending_ = true;
-          RCLCPP_INFO(this->get_logger(), "Updated soft-locked joints: %s", msg->data.c_str());
+          RCLCPP_INFO(this->get_logger(), "Toggled hard-locked joints: %s", msg->data.c_str());
         });
 
     obstacle_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
@@ -1328,7 +1632,7 @@ public:
 
       // col.collision_margin (0.155) is d_safe for solveStep's smooth
       // gradient cost -- it exists because the model's geoms declare a
-      // global 0.30 detection margin (ffw_sg2_smtm.xml) so contacts appear
+      // global 0.30 detection margin (ffw_bg2_large_margin_no_gripper_joint.xml) so contacts appear
       // well before real touching, giving the optimizer room to shape a
       // gradient. It is not a real safety boundary. Gating the rail's
       // accept/reject on that same value rejects (and clearToMargin pushes
@@ -1367,9 +1671,8 @@ public:
               d->qpos[i] = prev_qpos[i] + frac * (corrected[i] - prev_qpos[i]);
             mj_forward(m, d);
             ffw_ik::ContactResult probe;
-            solver.computeContacts(d, std::max(1, d->ncon), probe);
-            double probe_dist = probe.closest.empty() ? 0.30 : probe.closest.front().dist;
-            if (probe.closest.empty() || probe_dist >= col.collision_margin) {
+            solver.computeContacts(d, std::max(1, d->ncon), probe, &col);
+            if (probe.closest.empty() || probe.closest.front().clearance() >= 0.0) {
               found_safe = true;
             }
           }
@@ -1660,6 +1963,75 @@ public:
     }
   }
 
+  // ── Viewer menu actions (same topics/messages as ik_solver_cli.py) ──────
+
+  // EE yaw/roll/pitch soft locks live in joy_hand (/ik_solver/ee_lock), for
+  // both arms at once, exactly like ik_solver_cli.py. The state here is the
+  // menu's own record of what it last sent (the CLI keeps its own the same way).
+  bool ee_axis_locked(const std::string &axis) const {
+    auto it = ee_locks_.find(axis);
+    return it != ee_locks_.end() && it->second;
+  }
+  std::string toggle_ee_lock(const std::string &axis) {
+    bool locked = !ee_axis_locked(axis);
+    ee_locks_[axis] = locked;
+    for (const char *arm : {"l", "r"}) {
+      std_msgs::msg::String m;
+      m.data = std::string(locked ? "lock " : "unlock ") + axis + "_" + arm;
+      ee_lock_pub_->publish(m);
+    }
+    return "EE " + axis + " lock: " + (locked ? "LOCKED" : "UNLOCKED") + " (both arms)";
+  }
+
+  // Limit profiles: config/limit_profiles.txt, same format and messages as
+  // ik_solver_cli.py ([name] sections of `set <arm> <12 bounds>` lines; a
+  // global section adds `type global` + `frame <tf frame>` and is sent as
+  // `setg <arm> <frame> <12 bounds>`).
+  struct LimitProfileSection {
+    std::string name;
+    bool global = false;
+    std::string frame;
+    std::vector<std::string> set_lines;
+  };
+  std::vector<LimitProfileSection> read_limit_profiles() {
+    std::vector<LimitProfileSection> out;
+    std::ifstream in(kLimitProfileFile);
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.size() >= 2 && line.front() == '[' && line.back() == ']') {
+        out.push_back({line.substr(1, line.size() - 2), false, "", {}});
+      } else if (!out.empty()) {
+        if (line.rfind("set ", 0) == 0) out.back().set_lines.push_back(line);
+        else if (line == "type global") out.back().global = true;
+        else if (line.rfind("frame ", 0) == 0) out.back().frame = line.substr(6);
+      }
+    }
+    return out;
+  }
+  std::string load_limit_profile(const std::string &name) {
+    for (const auto &sec : read_limit_profiles()) {
+      if (sec.name != name) continue;
+      if (sec.set_lines.empty()) return "Profile '" + name + "' has no set lines.";
+      if (sec.global && sec.frame.empty()) return "Global profile '" + name + "' has no frame line.";
+      for (const auto &l : sec.set_lines) {
+        std_msgs::msg::String m;
+        // "set <arm> <bounds>" -> global: "setg <arm> <frame> <bounds>"
+        m.data = sec.global ? "setg " + l.substr(4, 1) + " " + sec.frame + l.substr(5) : l;
+        limit_profile_pub_->publish(m);
+      }
+      return std::string(sec.global ? "Global" : "Local") + " limit profile '" + name + "' loaded.";
+    }
+    return "Profile '" + name + "' not found.";
+  }
+  std::string clear_limit_profile(bool global) {
+    for (const char *arm : {"l", "r"}) {
+      std_msgs::msg::String m;
+      m.data = std::string(global ? "clearg " : "clear ") + arm;
+      limit_profile_pub_->publish(m);
+    }
+    return std::string(global ? "Global" : "Local") + " limit profile cleared (both arms).";
+  }
+
   void toggle_frozen_joint(const std::string& jname) {
     std::lock_guard<std::mutex> lock(pose_mutex_);
     // We treat the jname as an exact prefix or string to toggle
@@ -1693,49 +2065,6 @@ public:
                 res->message = "\n" + list_cb_();
             }
         });
-  }
-
-  // ── Soft locking helpers ─────────────────────────────────────────
-
-  /** Return the current set of soft-locked joint names. */
-  const std::vector<std::string>& get_soft_locked_joints() const {
-    return soft_locked_joints_;
-  }
-
-  /** Apply soft joint locks by projecting joint positions back within
-   *  the slack deadband from their locked center positions.
-   *  Called after solver.solveStep() in the main loop. */
-  void apply_soft_joint_locks(mjModel *m, mjData *d) {
-    if (soft_locked_joints_.empty()) return;
-
-    // Capture center positions on first call after lock engagement
-    if (soft_lock_capture_pending_) {
-      for (const auto &jname : soft_locked_joints_) {
-        int jnt_id = mj_name2id(m, mjOBJ_JOINT, jname.c_str());
-        if (jnt_id >= 0) {
-          soft_locked_joint_centers_[jname] = d->qpos[m->jnt_qposadr[jnt_id]];
-        }
-      }
-      soft_lock_capture_pending_ = false;
-    }
-
-    // Apply deadband clamping
-    for (const auto &jname : soft_locked_joints_) {
-      int jnt_id = mj_name2id(m, mjOBJ_JOINT, jname.c_str());
-      if (jnt_id < 0) continue;
-      int qposadr = m->jnt_qposadr[jnt_id];
-      auto it = soft_locked_joint_centers_.find(jname);
-      if (it == soft_locked_joint_centers_.end()) continue;
-      double center = it->second;
-      double slack = (jname.find("lift") != std::string::npos) ? lift_soft_slack_ : joint_soft_slack_;
-
-      double diff = d->qpos[qposadr] - center;
-      if (diff > slack) {
-        d->qpos[qposadr] = center + slack;
-      } else if (diff < -slack) {
-        d->qpos[qposadr] = center - slack;
-      }
-    }
   }
 
 private:
@@ -2334,6 +2663,10 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pose_pub_r_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr real_ee_error_pub_l_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr real_ee_error_pub_r_;
+  rclcpp::Publisher<ffw_collision_checker::msg::SolverLiveState>::SharedPtr live_state_pub_;
+  rclcpp::TimerBase::SharedPtr live_state_timer_;
+  ffw_collision_checker::msg::SolverLiveState last_live_state_;
+  bool live_state_published_ = false;
 
   bool hardware_mode_ = true;
   std::string robot_model_ = "bg2";
@@ -2347,6 +2680,12 @@ private:
   bool joint_state_seen_ = false;
 
   std::atomic<bool> home_reset_requested_{false};
+  rclcpp::Publisher<ffw_collision_checker::msg::SolverDebug>::SharedPtr debug_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ee_lock_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr limit_profile_pub_;
+  std::map<std::string, bool> ee_locks_;  // menu thread only
+  static constexpr const char *kLimitProfileFile =
+      "/home/lys/robotis_ws/src/ai_worker/ffw_collision_checker/config/limit_profiles.txt";
   std::atomic<bool> solving_to_home_{false};
   std::atomic<int> homing_ticks_{0};
   bool left_arm_enabled_ = true;
@@ -2360,16 +2699,16 @@ private:
   bool disable_idle_sleep_ = false;
   double clip_leash_max_dist_m_ = 0.01;
   double clip_leash_max_angle_rad_ = 0.1;
+  std::atomic<double> collision_scale_{0.5};
+  bool adaptive_step_ = false;
+  double step_near_ = 1.0;
+  double step_near_m_ = 0.002;
+  double step_far_m_ = 0.02;
+  double step_rot_near_rad_ = 0.035;
+  double step_rot_far_rad_ = 0.35;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameter_callback_handle_;
 
   std::vector<std::string> frozen_joints_{"head"};
-
-  // Soft locking — individual joints with slack deadband
-  std::vector<std::string> soft_locked_joints_;
-  std::map<std::string, double> soft_locked_joint_centers_;
-  bool soft_lock_capture_pending_ = false;
-  double joint_soft_slack_ = 3.0 * M_PI / 180.0;  // ±3 degrees for arm joints
-  double lift_soft_slack_ = 0.05;                   // ±5 cm for lift joint
 
   geometry_msgs::msg::PoseStamped latest_obstacle_pose_;
   bool obstacle_pose_received_{false};
@@ -2480,6 +2819,20 @@ public:
   bool disable_idle_sleep() const { return disable_idle_sleep_; }
   double clip_leash_max_dist_m() const { return clip_leash_max_dist_m_; }
   double clip_leash_max_angle_rad() const { return clip_leash_max_angle_rad_; }
+  double collision_scale() const { return collision_scale_.load(); }
+  // Per-tick step size for a target this far (m / rad) from the achieved pose;
+  // `far` (the config step_size) when adaptive_step is off.
+  double adaptive_step_size(double pos_err, double rot_err, double far) const {
+    if (!adaptive_step_) return far;
+    auto ramp = [&](double e, double e_near, double e_far) {
+      if (e <= e_near) return step_near_;
+      if (e >= e_far || e_far <= e_near) return far;
+      double u = (e - e_near) / (e_far - e_near);
+      return step_near_ + u * (far - step_near_);
+    };
+    return std::min(ramp(pos_err, step_near_m_, step_far_m_),
+                    ramp(rot_err, step_rot_near_rad_, step_rot_far_rad_));
+  }
   bool is_sync_requested() const { return hardware_sync_requested_; }
   const std::string &get_robot_model() const { return robot_model_; }
   void request_hardware_sync() { hardware_sync_requested_ = true; }
@@ -2490,6 +2843,15 @@ public:
     pose_changed_pub_->publish(msg);
   }
   bool is_solving_to_home() const { return solving_to_home_; }
+  std::string get_mode() {
+    std::lock_guard<std::mutex> lock(pose_mutex_);
+    return current_mode_;
+  }
+  void publish_solver_debug(ffw_collision_checker::msg::SolverDebug &msg) {
+    msg.header.stamp = this->now();
+    msg.header.frame_id = "world";
+    debug_pub_->publish(msg);
+  }
   void stop_solving_to_home() { solving_to_home_ = false; }
   int get_homing_ticks() const { return homing_ticks_; }
   void increment_homing_ticks() { homing_ticks_++; }
@@ -2688,13 +3050,14 @@ int main(int argc, char **argv) {
   auto node = std::make_shared<TeleopNode>();
 
   using ament_index_cpp::get_package_share_directory;
-  const std::string model = node->get_robot_model();
-  const std::string scene_file = (model == "smtm")
-      ? "scene_inverse_kinematic_smtm.xml"
-      : "scene_inverse_kinematic.xml";
+  // One MuJoCo model for the physical sg2, whatever robot_model says:
+  // scene_inverse_kinematic.xml -> ffw_bg2_large_margin_no_gripper_joint.xml.
+  // (The separate SMTM scene/MJCF was removed; the same model is used for
+  // gravity calibration and the excitation recorder's safety checks.)
   const std::string xml_path =
       get_package_share_directory("ffw_collision_checker") +
-      "/3rd_party/robotis_ffw/" + scene_file;
+      "/3rd_party/robotis_ffw/" + node->get_parameter("ik_scene").as_string();
+  RCLCPP_INFO(node->get_logger(), "IK scene: %s", xml_path.c_str());
 
   char error[1000];
   mjModel *m = mj_loadXML(xml_path.c_str(), nullptr, error, sizeof(error));
@@ -2734,31 +3097,40 @@ int main(int argc, char **argv) {
   }
   node->set_initial_poses(init_l, init_r);
 
-  ffw_ik::SolverConfig solver_cfg;
-  solver_cfg.damping = 2e-3;
-  solver_cfg.step_size = 0.15;
-  solver_cfg.tolerance = 2.5e-3; // 0.25cm
-  solver_cfg.track_orientation = true;
-
-  // Loosen stall conditions to prevent giving up during slow teleop
-  solver_cfg.ee_improvement_rate = 1e-5;
-  solver_cfg.ee_window = 15;
-
-  // Increase orientation weight significantly so it doesn't get suppressed by
-  // damping
-  solver_cfg.ori_weight = 0.5;
-
-  // Revert back to the default nullspace behavior (Type 0) to prevent the 
-  // Manipulability solver from violently jerking the arm backwards (which feels like a teleport).
-  solver_cfg.nullspace_type = 3;
-  solver_cfg.nullspace_amplitude = 0.1;
-
-  ffw_ik::CollisionCostConfig col_cfg;
-  col_cfg.collision_margin = 0.10;
-  col_cfg.weight_scale = 0.025;
+  // Shared with ffw_ik_shadow_solver (teleop_solver_config.hpp).
+  ffw_ik::SolverConfig solver_cfg = ffw_ik::teleopSolverConfig();
+  const ffw_ik::CollisionCostConfig col_base = ffw_ik::teleopCollisionConfig();
+  ffw_ik::CollisionCostConfig col_cfg = col_base;
+  double applied_collision_scale = 1.0;
+  // d_safe x collision_scale (global margin + every pair margin)
+  auto apply_collision_scale = [&](double sc) {
+    col_cfg = col_base;
+    col_cfg.collision_margin = col_base.collision_margin * sc;
+    for (auto &pm : col_cfg.pair_margins) pm.margin *= sc;
+    applied_collision_scale = sc;
+    RCLCPP_INFO(node->get_logger(), "collision d_safe x %.2f: global %.3f m, %zu pair margin(s)",
+                sc, col_cfg.collision_margin, col_cfg.pair_margins.size());
+  };
+  apply_collision_scale(node->collision_scale());
 
   ffw_ik::IKSolver solver(m);
   SimpleViewer viewer(m);
+
+  // Optional static wall (scene_inverse_kinematic_right_wall.xml). Arm side of
+  // a body = which of arm_l_link1 / arm_r_link1 it hangs under.
+  const int wall_geom = mj_name2id(m, mjOBJ_GEOM, "right_wall");
+  const int arm_root_l = mj_name2id(m, mjOBJ_BODY, "arm_l_link1");
+  const int arm_root_r = mj_name2id(m, mjOBJ_BODY, "arm_r_link1");
+  auto arm_side = [&](int body) {
+    for (int b = body; b > 0; b = m->body_parentid[b]) {
+      if (b == arm_root_l) return 0;
+      if (b == arm_root_r) return 1;
+    }
+    return -1;
+  };
+  if (wall_geom >= 0)
+    RCLCPP_INFO(node->get_logger(), "right_wall present: drawing virtual wall force "
+                "(param wall_force_k, N/m)");
 
   std::deque<double> err_hist, dist_hist;
 
@@ -2770,7 +3142,6 @@ int main(int argc, char **argv) {
     [&solver, node_ptr = node.get()]() {
        auto joints = solver.getJointNames();
        auto frozen = node_ptr->get_frozen_joints();
-       auto &soft = node_ptr->get_soft_locked_joints();
        std::stringstream ss;
        ss << "=== Joints ===\n";
        for (size_t i = 0; i < joints.size(); ++i) {
@@ -2778,18 +3149,55 @@ int main(int argc, char **argv) {
           for (const auto& f : frozen) {
              if (joints[i].find(f) != std::string::npos) is_frozen = true;
           }
-          bool is_soft = false;
-          for (const auto& s : soft) {
-             if (joints[i].find(s) != std::string::npos) is_soft = true;
-          }
-          std::string status = is_frozen ? "[LOCKED] " : (is_soft ? "[SOFT  ] " : "[      ] ");
+          std::string status = is_frozen ? "[LOCKED] " : "[      ] ";
           ss << "[" << (i+1) << "] " << status << joints[i] << "\n";
        }
-       ss << "\nLOCKED = hard-frozen (group), SOFT = soft-locked (individual, ±3° slack)";
+       ss << "\nLOCKED = hard-frozen in the IK solve (group toggle or /teleop_locks)";
        ss << "\nTo toggle a joint, publish its name to /teleop_locks";
        return ss.str();
     }
   );
+
+  // Viewer dropdown: joint locks, EE RPY locks, EE range limits.
+  viewer.setMenuProvider([&solver, node_ptr = node.get()](const std::string &page) {
+    std::vector<MenuItem> items;
+    if (page == "root") {
+      items.push_back({"Joint locks  >", 0, "joints", nullptr});
+      items.push_back({"EE RPY locks  >", 0, "ee", nullptr});
+      items.push_back({"EE range limits  >", 0, "range", nullptr});
+    } else if (page == "joints") {
+      const auto frozen = node_ptr->get_frozen_joints();
+      for (const auto &j : solver.getJointNames()) {
+        if (j.find("head") != std::string::npos) continue;  // always frozen
+        bool locked = false;
+        for (const auto &f : frozen)
+          if (j.find(f) != std::string::npos) locked = true;
+        items.push_back({std::string(locked ? "LOCKED   " : "free     ") + j, locked ? 2 : 1, "",
+                         [node_ptr, j]() {
+                           node_ptr->toggle_frozen_joint(j);
+                           return "Toggled lock: " + j;
+                         }});
+      }
+    } else if (page == "ee") {
+      for (const char *axis : {"yaw", "roll", "pitch"}) {
+        bool locked = node_ptr->ee_axis_locked(axis);
+        std::string a(axis);
+        items.push_back({"EE " + a + (locked ? "   LOCKED" : "   unlocked"), locked ? 2 : 1, "",
+                         [node_ptr, a]() { return node_ptr->toggle_ee_lock(a); }});
+      }
+    } else if (page == "range") {
+      for (const auto &sec : node_ptr->read_limit_profiles()) {
+        std::string n = sec.name;
+        items.push_back({"Load  " + n + (sec.global ? "  (global)" : "  (local)"), 0, "",
+                         [node_ptr, n]() { return node_ptr->load_limit_profile(n); }});
+      }
+      items.push_back({"Clear local limits", 0, "",
+                       [node_ptr]() { return node_ptr->clear_limit_profile(false); }});
+      items.push_back({"Clear global limits", 0, "",
+                       [node_ptr]() { return node_ptr->clear_limit_profile(true); }});
+    }
+    return items;
+  });
 
   if (node->is_hardware_mode()) {
     RCLCPP_INFO(
@@ -2884,7 +3292,28 @@ int main(int argc, char **argv) {
   int ticks_since_raw_move = 1'000'000;  // start "long inactive" so genuine idle can still sleep
   constexpr int kRecentActivityTicks = 15;  // ~150ms at 100Hz
 
+  // /ik_solver/debug bookkeeping
+  uint64_t debug_tick = 0;
+  auto prev_tick_start = std::chrono::steady_clock::now();
+  std::vector<std::string> dbg_joint_names(m->nq);
+  for (int j = 0; j < m->njnt; ++j) {
+    const char *jn = mj_id2name(m, mjOBJ_JOINT, j);
+    int adr = m->jnt_qposadr[j];
+    int n = (m->jnt_type[j] == mjJNT_FREE) ? 7 : (m->jnt_type[j] == mjJNT_BALL) ? 4 : 1;
+    for (int k = 0; k < n && adr + k < m->nq; ++k)
+      dbg_joint_names[adr + k] = std::string(jn ? jn : "?") + (n > 1 ? "_" + std::to_string(k) : "");
+  }
+
   while (viewer.enabled() && rclcpp::ok()) {
+    const auto tick_start = std::chrono::steady_clock::now();
+    const double loop_dt = std::chrono::duration<double>(tick_start - prev_tick_start).count();
+    prev_tick_start = tick_start;
+    bool solved_this_tick = false;
+    double solve_time = 0.0;
+    Eigen::Isometry3d dbg_target_l = Eigen::Isometry3d::Identity(), dbg_target_r = Eigen::Isometry3d::Identity();
+    if (node->collision_scale() != applied_collision_scale) {
+      apply_collision_scale(node->collision_scale());
+    }
     // Rail mode owns the tick: read once, gate everything below on it.
     bool rail_gs = node->is_rail_mode();
     if (rail_gs != prev_rail_gs) {
@@ -3089,6 +3518,16 @@ int main(int argc, char **argv) {
     ffw_ik::SolverConfig active_cfg = solver_cfg;
     if (node->is_solving_to_home()) {
       active_cfg.joint_vel_limit = 0.5; // limit to 0.5 rad/s for slow/safe homing/solving
+    } else {
+      // adaptive_step: step fraction from the larger of the two arms' target-vs-achieved gap
+      auto gap = [](const Eigen::Isometry3d &tgt, const Eigen::Isometry3d &ach, double &dp, double &dr) {
+        dp = (tgt.translation() - ach.translation()).norm();
+        dr = std::abs(Eigen::AngleAxisd(tgt.rotation() * ach.rotation().transpose()).angle());
+      };
+      double pl, rl, pr, rr;
+      gap(current_target_l, prev_achieved_l, pl, rl);
+      gap(current_target_r, prev_achieved_r, pr, rr);
+      active_cfg.step_size = node->adaptive_step_size(std::max(pl, pr), std::max(rl, rr), solver_cfg.step_size);
     }
 
     ffw_ik::StepResult res;
@@ -3125,8 +3564,13 @@ int main(int argc, char **argv) {
       // sleeping mid-input.
       bool operator_recently_active = ticks_since_raw_move < kRecentActivityTicks;
       if (!ee_settled || node->is_solving_to_home() || node->disable_idle_sleep()) {
+        const auto solve_t0 = std::chrono::steady_clock::now();
         res = solver.solveStep(d, current_target_l, current_target_r, active_cfg,
                                col_cfg, err_hist, dist_hist);
+        solve_time = std::chrono::duration<double>(std::chrono::steady_clock::now() - solve_t0).count();
+        solved_this_tick = true;
+        dbg_target_l = current_target_l;
+        dbg_target_r = current_target_r;
         ee_settled = res.converged || res.early_converged ||
                     (res.stalled && !operator_recently_active);
         if (node->ee_sleep_debug() && ee_settled && !ee_settled_before_check) {
@@ -3137,7 +3581,7 @@ int main(int argc, char **argv) {
             operator_recently_active, res.error);
         }
       } else {
-        solver.computeContacts(d, active_cfg.topk_contacts, res.contacts);
+        solver.computeContacts(d, active_cfg.topk_contacts, res.contacts, &col_cfg);
         res.min_dist = res.contacts.closest.empty() ? 0.30 : res.contacts.closest.front().dist;
         res.converged = true;
       }
@@ -3148,14 +3592,9 @@ int main(int argc, char **argv) {
       // gates itself on rail_dirty_ (hold on a stale tick, nothing moves).
       // Still refresh contacts for the viewer/collision-debug code below.
       node->apply_rail_sync(m, d, solver, active_cfg, col_cfg);
-      solver.computeContacts(d, active_cfg.topk_contacts, res.contacts);
+      solver.computeContacts(d, active_cfg.topk_contacts, res.contacts, &col_cfg);
       res.min_dist = res.contacts.closest.empty() ? 0.30 : res.contacts.closest.front().dist;
     }
-
-    // Apply soft joint locks (project joints within slack deadband). Rail
-    // overrides an active lock by design (confirmed with user) — skip it
-    // while rail owns the tick.
-    if (!rail_gs) node->apply_soft_joint_locks(m, d);
 
     if (node->is_solving_to_home()) {
       node->increment_homing_ticks();
@@ -3195,7 +3634,7 @@ int main(int argc, char **argv) {
       ffw_collision_checker::msg::CollisionDebug debug_msg;
       bool found_close_contact = false;
       for (const auto &c : res.contacts.closest) {
-        if (c.dist < col_cfg.collision_margin * 1.5 && c.dist > -0.3) {
+        if (c.dist < c.margin * 1.5 && c.dist > -0.3) {
           found_close_contact = true;
           const char *g1_name = mj_id2name(m, mjOBJ_GEOM, c.geom1);
           const char *g2_name = mj_id2name(m, mjOBJ_GEOM, c.geom2);
@@ -3283,7 +3722,7 @@ int main(int argc, char **argv) {
         node->get_raw_targets(raw_l, raw_r);
         RCLCPP_INFO(
             node->get_logger(),
-            "[SOLVER] L tgt=(%.3f %.3f %.3f) raw=(%.3f %.3f %.3f) ach=(%.3f %.3f %.3f) |clip-ach|L=%.4f |raw-ach|L=%.4f |raw-clip|L=%.4f | R tgt=(%.3f %.3f %.3f) raw=(%.3f %.3f %.3f) ach=(%.3f %.3f %.3f) |clip-ach|R=%.4f |raw-ach|R=%.4f err=%.4f conv=%d stalled=%d dist=%.4f nC=%d soft=%zu",
+            "[SOLVER] L tgt=(%.3f %.3f %.3f) raw=(%.3f %.3f %.3f) ach=(%.3f %.3f %.3f) |clip-ach|L=%.4f |raw-ach|L=%.4f |raw-clip|L=%.4f | R tgt=(%.3f %.3f %.3f) raw=(%.3f %.3f %.3f) ach=(%.3f %.3f %.3f) |clip-ach|R=%.4f |raw-ach|R=%.4f err=%.4f conv=%d stalled=%d dist=%.4f nC=%d",
             current_target_l.translation().x(), current_target_l.translation().y(),
             current_target_l.translation().z(), raw_l.translation().x(),
             raw_l.translation().y(), raw_l.translation().z(),
@@ -3300,15 +3739,14 @@ int main(int argc, char **argv) {
             (current_target_r.translation() - achieved_r.translation()).norm(),
             (raw_r.translation() - achieved_r.translation()).norm(),
             res.error, res.converged, res.stalled, res.min_dist,
-            res.contacts.total_contacts,
-            node->get_soft_locked_joints().size());
+            res.contacts.total_contacts);
         // §10 CBF wall: the body pair at the closest contact and how many CBF
         // rows the QP enforced (contacts within collision_margin). dist is the
         // same closest gap as above; the names discriminate a central
         // torso/head wall from a self-collision or the opposite arm.
         int n_within = 0;
         for (const auto &c : res.contacts.closest) {
-          if (c.dist > col_cfg.collision_margin) break;
+          if (c.clearance() > 0.0) break;
           ++n_within;
         }
         const char *b1 = nullptr, *b2 = nullptr;
@@ -3357,10 +3795,93 @@ int main(int argc, char **argv) {
     node->get_targets(current_target_l, current_target_r);
     node->publish_target_poses(current_target_l, current_target_r);
 
+    {
+      auto toPose = [](const Eigen::Isometry3d &T) {
+        geometry_msgs::msg::Pose p;
+        p.position.x = T.translation().x();
+        p.position.y = T.translation().y();
+        p.position.z = T.translation().z();
+        Eigen::Quaterniond q(T.rotation());
+        p.orientation.w = q.w();
+        p.orientation.x = q.x();
+        p.orientation.y = q.y();
+        p.orientation.z = q.z();
+        return p;
+      };
+      ffw_collision_checker::msg::SolverDebug dbg;
+      dbg.tick = debug_tick++;
+      dbg.loop_dt = loop_dt;
+      dbg.solve_time = solve_time;
+      dbg.mode = node->get_mode();
+      dbg.rail_mode = rail_gs;
+      dbg.solving_to_home = node->is_solving_to_home();
+      dbg.solved = solved_this_tick;
+      dbg.ee_settled = ee_settled;
+      dbg.operator_recently_active = ticks_since_raw_move < kRecentActivityTicks;
+      dbg.ticks_since_raw_move = std::min(ticks_since_raw_move, 1'000'000);
+      dbg.step_size = active_cfg.step_size;
+      dbg.converged = res.converged;
+      dbg.early_converged = res.early_converged;
+      dbg.stalled = res.stalled;
+      dbg.error = res.error;
+      dbg.min_dist = res.min_dist;
+      dbg.min_clearance = res.min_clearance;
+      dbg.objective_total = res.objective_total;
+      dbg.nullspace_weight = solved_this_tick ? solver.getLastActiveNullSpaceWeight() : 0.0;
+      dbg.fold_leak = solved_this_tick ? solver.getLastFoldLeak() : 0.0;
+      Eigen::Isometry3d raw_l, raw_r;
+      node->get_raw_targets(raw_l, raw_r);
+      dbg.raw_target_l = toPose(raw_l);
+      dbg.raw_target_r = toPose(raw_r);
+      dbg.target_l = toPose(dbg_target_l);
+      dbg.target_r = toPose(dbg_target_r);
+      dbg.frozen_joints = active_cfg.frozen_joints;
+      dbg.joint_names = dbg_joint_names;
+      dbg.qpos.assign(d->qpos, d->qpos + m->nq);
+      const Eigen::VectorXd &dq = solver.getLastDq();
+      if (solved_this_tick && dq.size() == m->nv) dbg.dq.assign(dq.data(), dq.data() + dq.size());
+      node->publish_solver_debug(dbg);
+    }
+
     // Carry this tick's achieved pose forward: it's what the wake-guard above
     // uses next time the solver has to resume from idle-sleep.
     prev_achieved_l = achieved_l;
     prev_achieved_r = achieved_r;
+
+    if (wall_geom >= 0) {
+      // Virtual wall force: the IK keeps each arm >= d_safe off the wall, so
+      // there is no physical contact. When an arm is held at the wall (within
+      // d_safe + 1 cm), F = K * (clipped target - achieved EE) . (into wall),
+      // i.e. how hard the operator pushes the goal past where the arm stopped.
+      const double k = node->get_parameter("wall_force_k").as_double();
+      SimpleViewer::WallForce wf[2];
+      double best[2] = {std::numeric_limits<double>::infinity(),
+                        std::numeric_limits<double>::infinity()};
+      for (int i = 0; i < d->ncon; ++i) {
+        const mjContact &c = d->contact[i];
+        if (c.geom1 != wall_geom && c.geom2 != wall_geom) continue;
+        const int other = (c.geom1 == wall_geom) ? c.geom2 : c.geom1;
+        const int side = arm_side(m->geom_bodyid[other]);
+        if (side < 0 || c.dist >= best[side]) continue;
+        best[side] = c.dist;
+        const Eigen::Vector3d n(c.frame[0], c.frame[1], c.frame[2]);  // geom1 -> geom2
+        const Eigen::Vector3d n_out = (c.geom1 == wall_geom) ? n : -n; // wall -> arm
+        const Eigen::Vector3d pos(c.pos[0], c.pos[1], c.pos[2]);
+        wf[side].at = pos - 0.5 * c.dist * n_out;
+        wf[side].dir = -n_out;
+        wf[side].dist = c.dist;
+      }
+      const Eigen::Isometry3d *tgt[2] = {&current_target_l, &current_target_r};
+      const Eigen::Isometry3d *ach[2] = {&achieved_l, &achieved_r};
+      for (int s = 0; s < 2; ++s) {
+        if (!std::isfinite(best[s]) || best[s] > col_cfg.collision_margin + 0.01) continue;
+        wf[s].active = true;
+        const double push =
+            (tgt[s]->translation() - ach[s]->translation()).dot(wf[s].dir);
+        wf[s].force_n = k * std::max(0.0, push);
+      }
+      viewer.setWallForces(true, wf[0], wf[1], k);
+    }
 
     viewer.setGoalPose(current_target_l, current_target_r,
                        solver_cfg.track_orientation);

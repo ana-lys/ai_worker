@@ -335,9 +335,10 @@ struct SolverThreadResult {
   std::string stop_reason;
 };
 
-void run_benchmark_parallel(mjModel* m, int num_tests, const ffw_ik::SolverConfig& solver_cfg, const ffw_ik::CollisionCostConfig& col_cfg, double kMinClearance, int kMaxSampleTries) {
+void run_benchmark_parallel(mjModel* m, int num_tests, const ffw_ik::SolverConfig& solver_cfg, const ffw_ik::CollisionCostConfig& col_cfg, double kMinClearance, int kMaxSampleTries,
+                            long seed = -1, const std::string& csv_path = "benchmark_results.csv") {
   std::cout << "Starting parallel benchmark with " << num_tests << " motions across 14 threads...\n";
-  std::ofstream csv_file("benchmark_results.csv");
+  std::ofstream csv_file(csv_path);
   csv_file << "motion_idx,solver_type,success,steps,pos_err,ori_err,ns_weight,min_dist,path_len,time_ms,reason\n";
 
   std::atomic<int> motion_counter{0};
@@ -357,6 +358,9 @@ void run_benchmark_parallel(mjModel* m, int num_tests, const ffw_ik::SolverConfi
       while (true) {
         int motion = motion_counter.fetch_add(1);
         if (motion >= num_tests) break;
+        // --seed: every motion gets its own fixed seed, so two runs see the
+        // same start/goal poses regardless of thread scheduling (A/B tests).
+        if (seed >= 0) rng.seed(static_cast<std::mt19937::result_type>(seed * 1000003L + motion));
 
         Eigen::VectorXd start_q(m->nq);
         mju_zero(d->qpos, m->nq);
@@ -723,6 +727,12 @@ int main(int argc, char **argv) {
   bool is_benchmark = false;
   bool is_unit_tests = false;
   int num_tests = 1000;
+  // --scene=<file>: IK scene in 3rd_party/robotis_ffw (default the bg2 solver
+  // scene; scene_inverse_kinematic_smtm.xml = the SG2 SMTM solver model).
+  std::string scene = "scene_inverse_kinematic.xml";
+  long seed = -1;                              // --seed=N: reproducible motions
+  std::string csv_out = "benchmark_results.csv";  // --out=<csv>
+  std::string fold_mode = "legacy";            // --fold=legacy|legacy_proj|barrier|new
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--benchmark")
@@ -731,12 +741,21 @@ int main(int argc, char **argv) {
       is_unit_tests = true;
     else if (arg.find("--num-tests=") == 0) {
       num_tests = std::stoi(arg.substr(12));
+    } else if (arg.find("--scene=") == 0) {
+      scene = arg.substr(8);
+    } else if (arg.find("--seed=") == 0) {
+      seed = std::stol(arg.substr(7));
+    } else if (arg.find("--out=") == 0) {
+      csv_out = arg.substr(6);
+    } else if (arg.find("--fold=") == 0) {
+      fold_mode = arg.substr(7);
     }
   }
   using ament_index_cpp::get_package_share_directory;
   const std::string xml_path =
       get_package_share_directory("ffw_collision_checker") +
-      "/3rd_party/robotis_ffw/scene_inverse_kinematic.xml";
+      "/3rd_party/robotis_ffw/" + scene;
+  std::cout << "[test] IK scene: " << xml_path << "\n";
 
   char error[1000];
   mjModel *m = mj_loadXML(xml_path.c_str(), nullptr, error, sizeof(error));
@@ -780,6 +799,24 @@ int main(int argc, char **argv) {
   col_cfg.cbf_alpha = 1.0;
   col_cfg.weight_scale = 0.025;
   col_cfg.epsilon = 1e-1;
+  // --fold=new: the 2026-12-01 teleop fold settings (exponential barrier,
+  // EE-null-space projection, smooth leak) instead of the linear 0.025 pull.
+  if (fold_mode == "new" || fold_mode == "barrier") {
+    // "barrier" = same fold barrier without the null-space projection
+    solver_cfg.project_secondary = (fold_mode == "new");
+    col_cfg.arm_dist_weight = 0.005;
+    col_cfg.arm_fold_barrier_dist = 0.20;
+    col_cfg.arm_fold_barrier_scale = 0.02;
+    col_cfg.arm_fold_leak_dist = 0.24;
+    col_cfg.arm_fold_leak_scale = 0.01;
+  } else if (fold_mode == "legacy_proj") {
+    // the linear 0.025 fold, but projected into the EE null space
+    solver_cfg.project_secondary = true;
+  } else if (fold_mode != "legacy") {
+    std::cerr << "[test] --fold must be legacy, legacy_proj, barrier or new\n";
+    return 1;
+  }
+  std::cout << "[test] fold config: " << fold_mode << "\n";
 
   constexpr double kMinClearance = 0.10;
   constexpr int kMaxSampleTries = 1500;
@@ -795,7 +832,7 @@ int main(int argc, char **argv) {
   }
 
   if (is_benchmark) {
-    run_benchmark_parallel(m, num_tests, solver_cfg, col_cfg, kMinClearance, kMaxSampleTries);
+    run_benchmark_parallel(m, num_tests, solver_cfg, col_cfg, kMinClearance, kMaxSampleTries, seed, csv_out);
     mj_deleteData(d);
     mj_deleteModel(m);
     return 0;

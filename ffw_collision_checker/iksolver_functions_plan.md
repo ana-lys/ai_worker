@@ -157,7 +157,7 @@ is internally consistent.
   arm joints 3-16`, no free joint).
 - **Main loop** (2323-2581): obstacle mocap 2328-2353, `apply_continuous_head_sync` 2355,
   `get_targets` 2358, err-hist clear on target move 2361-2366, `solveStep` 2375-2377,
-  `apply_soft_joint_locks` 2380, home/pose load 2452-2453, `apply_hardware_sync` 2456,
+  home/pose load 2452-2453, `apply_hardware_sync` 2456,
   `mj_forward` 2462, read achieved 2465-2485, `clip_target` 2566 (leash; accum never rebased).
   Teleop config: `collision_margin = 0.10`, `step_size 0.15` (~2212-2233).
 
