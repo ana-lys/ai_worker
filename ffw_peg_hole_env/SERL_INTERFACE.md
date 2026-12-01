@@ -64,16 +64,24 @@ Always receive with `recv_multipart()` and decode with `wire.decode_frame_parts(
 
 `reason` (TERMINATED only):
 
-| value | name | when | negative fail reward | RESET AUTO next |
+| value | name | when | failure priced (`r_fail`) | RESET AUTO next |
 |---|---|---|---|---|
-| 1 | SUCCESS | tip ≥ push − 1 mm in (34 mm at the 35 mm push; 29 mm at the 30 mm push the lift −0.30 setup uses since 2026-10-05), ≤ 2 mm off the axis | — (success bonus) | new pair |
+| 1 | SUCCESS | tip ≥ push − 1 mm in (34 mm at the 35 mm push; 29 mm at the 30 mm push the lift −0.30 setup uses since 2026-10-05), ≤ 5 mm off the axis (measured; 2 mm until 2026-10-05) | — (success bonus) | new pair |
+
+**The bottom of the bore (2026-10-05):** push-back there is expected. The force counts with a weight that
+falls with depth past the success depth: 1 at −0.5 mm, 0.95 at −0.4, 0.2 at 0, 0 from +1 mm (linear in
+between). It scales the force term, the JAM / RIM rules and the success-quality peak; in that band no
+BIND / BLOCKED / j7 trigger and no hardware guard fires.
+
+| value | name | when | failure priced (`r_fail`) | RESET AUTO next |
+|---|---|---|---|---|
 | 2 | JAM | push-back > 10 N | yes | retry |
 | 3 | RIM | > 8 N for 2 ticks within 2 mm of the rim | yes | retry |
 | 10 | BIND | push-back > 7 N for 2 ticks (or the hole arm loaded > 300 mA) | yes | retry |
 | 9 | OFF_AXIS | peg face > 5 mm below the block top, > 2.5 cm off the axis (heading down beside the block) | yes | retry |
 | 4 | BLOCKED | the command descends, the peg does not | yes | retry |
 | 5 | TIMEOUT | 20 s | no | new pair |
-| 6 | SAFETY | gear guard, hole pushed > 6 mm, hard edge (25 N), left j7 | yes | new pair |
+| 6 | SAFETY | a hardware guard: gear guard (left j7), hard edge (25 N), hard j7. (The hole-pushed watch is gone, 2026-10-05: what trips no hardware is a legal interaction.) | yes | one retry of the same pair, then a new pair |
 | 8 | ABORT | `EnvCmd ABORT` | yes | new pair |
 | 7 | INTERVENTIONS | retired (not sent) | | |
 
@@ -84,10 +92,34 @@ bootstrapping. Every other reason is a true terminal.
 after clipping on POLICY frames, the machine's on INTERVENTION frames. `priv.policy_delta` is
 what the client sent.
 
-`reward` per tick: success bonus 1 + 0.5·(1 − F_peak/10 N) on SUCCESS; potential-based
-progress shaping (≤ 0.3 per episode); −0.01·clip(F/10 N) force penalty every tick; on a JAM /
-RIM / other failure −0.5 − 0.5·(share of the 34 mm not reached); none on TIMEOUT. Terms are in priv
-(`r_success`, `r_shape`, `r_force`, `r_fail`, `return`).
+**Reward profiles** (server `--reward-profile`, 2026-10-06): `shaped` (below) or `binary` = the original
+HIL-SERL reward, **1 on the SUCCESS frame, 0 on every other frame** (failures, timeouts, interventions
+all 0). Demos per profile: `expert_v3_fixedhole_20261006_reward_v3` (shaped),
+`expert_v3_fixedhole_20261006_binary` (binary). Use the demos that match the server's profile.
+
+`reward` per tick, profile `shaped` (2026-10-05 scheme, rescaled 2026-10-06):
+
+| term | value |
+|---|---|
+| alive | **−0.06 every tick** (20 s of waiting = −18, ≈ −5.7 discounted at γ 0.99; Markov, the critic needs no clock) |
+| success | **10 + 5·(1 − F_peak/10 N)**: +10 … +15 |
+| shaping | potential-based progress, ≤ 0.3 per episode |
+| force | −0.01·clip(F/10 N) every tick (F weighted down at the bottom) |
+| failure, **in the hole** (tip > 2 mm in: JAM / BIND / j7 / BLOCKED / a hardware guard) | **+4·(depth / success depth) − 0.05·F[N]**: a deep bind is progress |
+| failure, **on top** (tip within 2 mm of the rim or above: RIM, or any of the above there) | **−2·min(off-axis / 25 mm, 1) − 0.05·F[N]** |
+
+The force term is linear and **uncapped** (a slam always costs more) and the same on top and in the
+hole. Discounted from the episode start (γ 0.99, reach in 15 ticks, 0.67 mm/tick in the bore) the
+ladder is monotone: hover −5.7 < on top far −3.1 < on top centred (12 N) −1.4 < in hole 5 mm −1.0 <
+15 mm −0.8 < 25 mm −0.7 < SUCCESS +2.9 … +5.2. These values assume the failure ENDS the policy's
+segment; if the learner bootstraps through the intervention frames, the expert's later success
+(+10 … +15) is added, discounted, to every ending -- check which your learner does.
+| **OFF_AXIS** (down beside the block) | **−20** |
+| TIMEOUT / ABORT | none (the alive cost already priced the wait) |
+
+In intervene mode the failure value lands on the policy's last frame and the expert finishes. Terms
+are in priv (`r_success`, `r_shape`, `r_force`, `r_fail`, `return`); the alive term is in `reward`
+and `return` only (no priv field of its own, so the frame layout is unchanged).
 
 ## Client → server
 
@@ -112,9 +144,9 @@ ignored.
 
   | params[0] | mode | the next episode starts |
   |---|---|---|
-  | 0 | AUTO (default) | after a JAM / RIM / BIND / OFF_AXIS / BLOCKED failure: a **retry** — same hole (re-seated), peg at the failed episode's **last good state** (the last policy pose with the tip ≥ 3 mm above the rim: the closest pose outside the hole); at most 3 retries per pair. Otherwise: a **new random pair** |
+  | 0 | AUTO (default) | after a JAM / RIM / BIND / OFF_AXIS / BLOCKED failure: a **retry** — same hole (re-seated), peg at the failed episode's **last good state** (the last policy pose with the tip ≥ 3 mm above the rim: the closest pose outside the hole); at most 3 retries per pair. After SAFETY: **one** retry of the same pair (whatever that retry ends with, then a new pair). Otherwise: a **new random pair** |
   | 1 | RANDOM | always a new random pair (evaluation, or the client's curriculum mix) |
-  | 2 | RETRY | a retry of the last episode whatever its reason (except SAFETY / ABORT → new pair) |
+  | 2 | RETRY | a retry of the last episode whatever its reason (except ABORT, or the one retry after a SAFETY already used → new pair) |
 
   `episode_id` sets the next episode's id (0 = keep counting).
 - 2 PAUSE — stop after the current episode (IDLE); 3 RESUME; 4 ABORT — end the episode now
@@ -146,13 +178,31 @@ A failure therefore ends its episode with the negative reward; the retry is a NE
 (`reset_kind` 1, `parent_episode` = the failed one) that starts at the good state and can end
 with the success reward.
 
-`--failure-mode intervene` (server) is a **SERL intervention** instead: on a trigger the policy's
-last frame gets the fail penalty (the bad state), then the machine takes over for the rest of the
-episode — pulls the peg straight out (`priv.mode` 2), re-seats the hole with the reset's edge press
-(`priv.mode` 7: the bind may have shifted it in its play), then the scripted expert (the one that
-recorded the demos) aligns over the axis and inserts (`priv.mode` 6) — INTERVENTION frames
-whose `tag.action` is the expert's applied delta; the episode ends SUCCESS (or the expert's own
-failure reason) and gets 10 s extra before TIMEOUT. Store INTERVENTION transitions with
+`--failure-mode intervene` (server) is a **SERL intervention** instead: on ANY policy failure the
+policy's last frame gets the fail penalty (the bad state; a POLICY frame, no TERMINATED), then the
+machine takes over for the rest of the episode, by failure:
+
+- **Any failure INSIDE the hole** (tip > 2 mm in AND ≤ 5 mm off the axis: JAM / BIND / BLOCKED / left
+  j7; 2026-10-06): unload 1 mm and roll the peg back to aligned about its tip from its measured pose
+  (`priv.mode` 8 align), then the expert inserts **from that depth** (6 expert) -- no pull-out, no
+  re-seat, no saved pose.
+- **JAM / RIM** (loaded, maybe tilted): roll the peg back to the aligned orientation about its tip
+  while the tip moves up the hole axis, from its MEASURED pose, until aligned and clear (`priv.mode`
+  8 align), then the scripted expert inserts (6 expert).
+- **BIND / BLOCKED / OFF_AXIS / left j7:** straight out with the orientation kept (2), re-seat the
+  hole with the reset's edge press (7 seat: the bind may have shifted it in its play), the peg back
+  to the episode's saved pose = the last good state, as a retry starts (3 trace_back), then the
+  expert (6).
+- **TIMEOUT** (the policy's 20 s ran out): no TERMINATED either. The policy's last frame gets only
+  **−0.1** (not the fail penalty); out of the bore first if the tip is in it (2), then the expert (6).
+- **SAFETY** is never an intervention: it ends the episode (reward from the reward function). Safety
+  halts (gear guard, hole pushed, hard edge, left j7) are checked only while the **policy or the
+  expert** drives; the machine's own moves (align, pull_out, seat, trace_back) and resets are not
+  halted -- the IK solver keeps the collision margins.
+
+All of these are INTERVENTION frames whose `tag.action` is the machine's applied delta; the
+episode ends SUCCESS (or the expert's own failure reason), and the machine gets 20 s from the
+intervention before TIMEOUT. Store INTERVENTION transitions with
 `is_intervention=True`, exactly like a human (SpaceMouse) intervention on the client side.
 `terminate` (+ retry) teaches "don't go there"; `intervene` also shows how to get out and finish.
 

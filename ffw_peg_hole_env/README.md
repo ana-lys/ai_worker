@@ -82,7 +82,7 @@ peg/hole poses), so sim and robot score the same way. Per step:
 
 | term | value |
 |---|---|
-| success | once (terminal), tip ≥ 34 mm in and ≤ 2 mm off the axis: **1 + 0.5 · (1 − F_peak / 10 N)**, floored at 1. F_peak = highest push-back since the peg could first touch the hole: 0 N → 1.5, 2 N → 1.4, 4 N → 1.3, 10 N → 1.0 |
+| success | once (terminal), tip ≥ success depth in and ≤ 5 mm off the axis (force at the bottom weighted down, see SERL_INTERFACE.md): **1 + 0.5 · (1 − F_peak / 10 N)**, floored at 1. F_peak = highest push-back since the peg could first touch the hole: 0 N → 1.5, 2 N → 1.4, 4 N → 1.3, 10 N → 1.0 |
 | shape | potential-based progress φ′ − φ, φ = −0.3 · mean(lateral/5 cm, tilt/5°, depth-to-go/7.4 cm), each capped at 1; depth below the rim only counts on the hole axis. At most +0.3 per episode |
 | force | −0.01 · clip(F_pb / 10 N, 0, 1) every step, no dead zone |
 | fail | once (terminal), only while the peg can touch the hole: F_pb > 10 N (jam; a stuck peg that keeps being pushed ends here), or > 8 N for 2 ticks with the tip ≤ 6 mm in (rim strike). **−0.5 − 0.5 · share of the 34 mm not reached**: jam at 33 mm ≈ −0.5, stuck at 17 mm ≈ −0.75, rim ≈ −1 |

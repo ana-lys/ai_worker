@@ -29,7 +29,7 @@ pub.send(wire.encode_env_cmd(wire.RESET, params=(float(mode), 0, 0, 0, 0, 0, 0, 
 |---|---|
 | `wire.RESET_AUTO` (0) | after JAM / RIM / BIND / OFF_AXIS / BLOCKED: a **retry** of the same pair from the failed episode's **last good state** (last policy pose with the tip ≥ 3 mm above the rim), ≤ 3 retries per pair; otherwise a new random pair |
 | `wire.RESET_RANDOM` (1) | always a new random pair — use for evaluation, or a share of training resets as a curriculum mix |
-| `wire.RESET_RETRY` (2) | retry the last episode (not after SAFETY / ABORT) |
+| `wire.RESET_RETRY` (2) | retry the last episode (not after ABORT, or after the one SAFETY retry) |
 
 ## 3. Failures end the episode (no more mid-episode machine interventions)
 
@@ -40,7 +40,8 @@ with the negative fail reward**, and the retry is a **new** episode that can end
 |---|---|---|---|
 | SUCCESS 1 | positive | terminated | new pair |
 | JAM 2, RIM 3, **BIND 10** (new), **OFF_AXIS 9** (now sent), BLOCKED 4 | negative | terminated | retry |
-| SAFETY 6, ABORT 8 | negative | terminated | new pair |
+| SAFETY 6 | negative | terminated | one retry of the same pair, then a new pair |
+| ABORT 8 | negative | terminated | new pair |
 | TIMEOUT 5 | none | **truncated** (keep bootstrapping) | new pair |
 
 INTERVENTION frames (2) only appear if the server runs `--failure-mode intervene`, which is a
@@ -71,8 +72,15 @@ terminated = TERMINATED and reason != TIMEOUT, truncated = reason == TIMEOUT)`.
 - **SUCCESS depth** is now push − 1 mm (29 mm on this setup), not a fixed 34 mm.
 - **Interaction zone 2.5 cm** (was 2 cm): the policy may act on the rim / block top that far from
   the axis; **OFF_AXIS** fires only once the peg face is 5 mm below the block top outside it.
-- **`--failure-mode intervene` is a real SERL intervention:** the machine pulls out and the scripted
-  expert drives to the goal (see section 3). Store those frames `is_intervention=True`.
+- **`--failure-mode intervene` is a real SERL intervention on ANY policy failure** (JAM / RIM too,
+  2026-10-05): the machine recovers (JAM / RIM: align, pull out; others: pull out, re-seat, back to
+  the saved pose) and the scripted expert drives to the goal (see SERL_INTERFACE.md). Store those
+  frames `is_intervention=True`. New `priv.mode` code 8 (align). In intervene mode the policy's
+  TIMEOUT is an intervention too (then the expert); TIMEOUT only ends an episode once the machine's
+  own 20 s run out.
+- **New reward scale (2026-10-05)**: alive −0.02/tick, success +10…+15, failures priced by where the
+  peg is (in the hole positive by depth, on top ≈ 0 when centred, OFF_AXIS −20). Rewards are ~10×
+  larger than before: check any reward normalisation / clipping on the client. Table in SERL_INTERFACE.md.
 - The frame layout did not change (still type 14).
 
 ## 6. Verified locally

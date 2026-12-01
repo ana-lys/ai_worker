@@ -8,6 +8,10 @@ red = failed. The arms travel between points (peg backs out, the left arm carrie
 the next point with the peg hovering aligned --tip above the rim, insert);
 --teleport jumps instead.
 
+The wrist render cameras (wrist_cam_l / _r, what the server renders) get three
+arrows: red = image right, green = image up, blue = view direction
+(--no-cam-axes to hide them).
+
   MUJOCO_GL=glfw ../ffw_collision_checker/scripts/.venv/bin/python tests/sweep_box_view.py
   --n 5 --nz 3 --speed 10 --lift -0.3
 """
@@ -28,6 +32,7 @@ from ffw_peg_hole_env.peg_hole import rel_aligned  # noqa: E402
 from ffw_peg_hole_env.sim_backend import DEFAULT_LIFT  # noqa: E402
 
 GREY, YELLOW, GREEN, RED = (0.6, 0.6, 0.6, 0.6), (1.0, 0.85, 0.0, 1.0), (0.1, 0.9, 0.2, 0.9), (1.0, 0.1, 0.1, 0.9)
+CAM_X, CAM_Y, CAM_VIEW = (1.0, 0.1, 0.1, 1.0), (0.1, 1.0, 0.1, 1.0), (0.2, 0.4, 1.0, 1.0)   # image right, up, view dir
 
 
 def reset_at(task, dh, tip):
@@ -90,9 +95,12 @@ def main():
     ap.add_argument("--travel-speed", type=float, default=0.05, help="m/s (sim time) between grid points")
     ap.add_argument("--teleport", action="store_true", help="jump between grid points instead of moving")
     ap.add_argument("--no-pause", action="store_true", help="run every episode without waiting for Enter")
+    ap.add_argument("--no-cam-axes", action="store_true",
+                    help="don't draw the wrist render cameras' axes (red = image right, green = image up, blue = view)")
     a = ap.parse_args()
 
-    b = MujocoBackend(hz=15.0, view=True, timestep=a.timestep, cameras=False, lift=a.lift)
+    # cameras=True only adds the wrist_cam_* to the model; nothing is rendered offscreen here
+    b = MujocoBackend(hz=15.0, view=True, timestep=a.timestep, cameras=not a.no_cam_axes, lift=a.lift)
     with b.viewer.lock():
         b.viewer.opt.sitegroup[:] = 0                                    # hide every site (all 6 groups)
     task = PegHoleTask(b, PegHoleConfig())
@@ -110,7 +118,23 @@ def main():
     box_h = np.array([c.hole_xy, c.hole_xy, 0.5 * (c.hole_z[1] - c.hole_z[0])])
     R = rot(H_nom)
 
+    current = [None]                                                     # grid index drawn yellow
+
+    def cam_axes(scn, length=0.08, width=0.004):
+        m, d = b.m, b.d
+        for c in range(m.ncam):
+            p, R = d.cam_xpos[c], d.cam_xmat[c].reshape(3, 3)            # MuJoCo camera: x right, y up, looks along -z
+            for axis, rgba in ((R[:, 0], CAM_X), (R[:, 1], CAM_Y), (-R[:, 2], CAM_VIEW)):
+                if scn.ngeom >= scn.maxgeom:
+                    return
+                g = scn.geoms[scn.ngeom]
+                mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_ARROW, np.zeros(3), np.zeros(3), np.zeros(9),
+                                    np.array(rgba, dtype=np.float32))
+                mujoco.mjv_connector(g, mujoco.mjtGeom.mjGEOM_ARROW, width, p, p + length * axis)
+                scn.ngeom += 1
+
     def draw(cur=None):
+        current[0] = cur
         scn = b.viewer.user_scn
         with b.viewer.lock():
             scn.ngeom = 0
@@ -126,6 +150,16 @@ def main():
                                     np.array([0.003 if i != cur else 0.005, 0, 0]),
                                     pos(H_nom) + R @ p, np.eye(3).flatten(), np.array(rgba, dtype=np.float32))
                 scn.ngeom += 1
+            if not a.no_cam_axes:
+                cam_axes(scn)
+
+    if not a.no_cam_axes:                                                # redraw before every frame: the cameras move
+        viewer_sync = b.viewer.sync
+
+        def sync(*args, **kw):
+            draw(current[0])
+            viewer_sync(*args, **kw)
+        b.viewer.sync = sync
 
     dt = 1.0 / (15.0 * a.speed)
     ok = 0

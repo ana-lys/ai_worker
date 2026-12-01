@@ -37,8 +37,8 @@ FINGER_AXIS_SIGN = {"r1": 1.0, "r2": -1.0, "l1": -1.0, "l2": 1.0}
 # gripper). Offsets [m] from the CAD camera position, extra downward pitch of the
 # view [deg]. Image up = link7 +x on both cameras.
 DEFAULT_CAM_MOUNT = {
-    "right": {"up": 0.10, "forward": 0.05, "pitch_down_deg": 30.0},   # peg camera
-    "left": {"up": 0.0, "forward": 0.0, "pitch_down_deg": 0.0},       # hole camera
+    "right": {"up": 0.0, "forward": 0.0, "pitch_down_deg": 0.0},       # peg camera (CAD D405 pose)
+    "left": {"up": 0.0, "forward": 0.0, "pitch_down_deg": 0.0},       # hole camera (CAD D405 pose)
 }
 # Robot joint angles on 2026-10-01: left near a peg-hole test pose, right parked.
 DEFAULT_START = {

@@ -75,7 +75,7 @@ INTERVENTION frames); `priv.policy_delta` is what the policy sent (`policy_delta
 | 43 | `policy_delta_valid` | 1 | 1 = a fresh policy delta drove this tick |
 | 44 | `delta_age` | 1 | s since the newest policy delta arrived, capped at 10 (10 = none yet) |
 | 45 | `clamped` | 1 | 1 = the server's box / above-rim clamp changed the command this tick |
-| 46 | `mode` | 1 | who drives the NEXT tick: 0 idle, 1 policy, 2 pull_out (machine), 4 reset, 5 fault, 6 expert (machine intervention to the goal), 7 seat (machine re-seats the hole first); 3 trace_back retired |
+| 46 | `mode` | 1 | who drives the NEXT tick: 0 idle, 1 policy, 2 pull_out (machine), 3 trace_back (machine: the peg back to the saved pose), 4 reset, 5 fault, 6 expert (machine intervention to the goal), 7 seat (machine re-seats the hole), 8 align (machine: roll a jammed peg back to aligned, tip up) |
 | 47 | `interventions` | 1 | machine interventions so far this episode (--failure-mode intervene only) |
 | 48 | `reset_kind` | 1 | how this episode started: 0 a new random pair, 1 a retry from the parent's good state |
 | 49 | `retry_count` | 1 | retries of this hole / peg pair so far (0 = a new pair) |
@@ -88,7 +88,7 @@ INTERVENTION frames); `priv.policy_delta` is what the policy sent (`policy_delta
 | 56 | `rim_strike` | 1 | 1 = the failure was a rim strike |
 | 57 | `blocked` | 1 | 1 = blocked progress (command descends, peg does not) |
 | 58 | `safety` | 1 | 1 = live safety stop this tick (gear guard, hard edge, left j7, hole pushed) |
-| 59 | `hole_shift` | 1 | hole moved sideways since the peg was last clear, m |
+| 59 | `hole_shift` | 1 | hole PUSHED sideways since the peg was last clear (measured minus the IK solver's commanded hole arm), m |
 | 60 | `j7_left_change` | 1 | |left j7 current change| since the peg was last clear, mA (gear guard input) |
 | 61:63 | `limit_frame_ok` | 2 | 1 = peg_hole_frame_r / _l found on TF (obs limit_* valid) |
 | 63:65 | `image_age` | 2 | s between receiving the right / left wrist image and this frame, capped at 10 (10 = none) |

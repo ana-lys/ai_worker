@@ -129,7 +129,7 @@ def pose_from(u, a, t):
     H[:3, 3] = H0[:3, 3] + H0[:3, :3] @ np.array([hx, gy, gz])
     H[:3, :3] = H0[:3, :3] @ Rot.from_euler("yz", tilt, degrees=True).as_matrix()   # the align GUI's tilt
     hole_ee = H @ np.linalg.inv(pht.HOLE_TOOL)
-    s0 = pht.TOP + lerp(0.02, 0.04, u[5])                                             # Teach.sample_peg's ranges
+    s0 = pht.TOP + lerp(*a.peg_height, u[5])                                          # Teach.sample_peg's ranges
     py, pz = lerp(-a.xy, a.xy, u[6]), lerp(-a.xy, a.xy, u[7])
     ptilt = [lerp(-a.tilt, a.tilt, x) for x in u[8:11]]
     rel = phs.T_from([s0, py, pz], Rot.from_euler("xyz", ptilt, degrees=True).as_matrix()
@@ -172,13 +172,17 @@ class Recorder:
         else:
             self.index = {"plan": {"n": a.n, "sobol_seed": a.sobol_seed, "dims": DIMS, "extent_m": a.extent,
                                    "height_m": a.height, "tilt_range_deg": a.tilt_range, "xy_m": a.xy,
-                                   "tilt_deg": a.tilt, "hover_m": a.hover, "insert_speed": a.insert_speed,
+                                   "tilt_deg": a.tilt, "peg_height_m": a.peg_height,
+                                   "box": [a.box_across, a.box_up, a.box_tilt], "hover_m": a.hover, "insert_speed": a.insert_speed,
                                    "hover_speed": a.hover_speed, "offset": a.offset, "lift": a.lift,
                                    "started": datetime.now().isoformat(timespec="seconds")}, "poses": {}}
         p = self.index["plan"]
-        for k in ("sobol_seed", "extent_m", "height_m", "tilt_range_deg", "xy_m", "tilt_deg"):
+        for k in ("sobol_seed", "extent_m", "height_m", "tilt_range_deg", "xy_m", "tilt_deg", "peg_height_m", "box"):
             arg = {"sobol_seed": a.sobol_seed, "extent_m": a.extent, "height_m": a.height,
-                   "tilt_range_deg": a.tilt_range, "xy_m": a.xy, "tilt_deg": a.tilt}[k]
+                   "tilt_range_deg": a.tilt_range, "xy_m": a.xy, "tilt_deg": a.tilt, "peg_height_m": a.peg_height,
+                   "box": [a.box_across, a.box_up, a.box_tilt]}[k]
+            if k in ("peg_height_m", "box") and k not in p:
+                continue                                  # a plan from before these args (the old defaults)
             if json.dumps(p[k]) != json.dumps(arg):
                 raise SystemExit(f"{self.index_file}: plan {k} = {p[k]}, args say {arg}; use the same args or "
                                  f"another --demo-dir")
@@ -254,7 +258,7 @@ class Recorder:
                 print(f"  MANUAL: align the peg by eye with the right SpaceMouse (model said y {off[0]:+.2f} "
                       f"z {off[1]:+.2f} mm), Enter in the teach window = record; s = skip pose; q = quit")
                 self.key()
-                srv.watch = srv.hole_now()
+                srv.watch = srv.hole_drift()
                 t.phase("manual")
                 try:
                     while True:

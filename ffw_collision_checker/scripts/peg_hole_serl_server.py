@@ -49,6 +49,7 @@ sys.path.insert(0, str(HERE.parents[1] / "ffw_peg_hole_env"))
 sys.path.insert(0, str(HERE.parents[1] / "ffw_zmqinterface"))
 from ffw_peg_hole_env import effort, images, observation, wire  # noqa: E402
 from ffw_peg_hole_env.episode import EpisodeMachine  # noqa: E402
+from ffw_peg_hole_env.reward import RewardConfig  # noqa: E402
 from ffw_peg_hole_env.geometry import SafetyBox, apply_delta, clip_delta, delta_between, pose_error  # noqa: E402
 from ffw_zmqinterface import gateway_node as gwn, protocol as gw  # noqa: E402
 import peg_hole_random as phr  # noqa: E402
@@ -63,13 +64,21 @@ WATCHDOG_S = 0.2
 POLICY_WAIT = 0.04                                      # s a policy tick waits for the client's reply to the last frame
 # workspace box for the peg tool point, hole tool frame (x = insertion axis up, from the
 # hole tool origin): along x TOP - push - 3 mm .. TOP + 6 cm, across +-6 cm; tilt +-10 deg
-BOX_ACROSS, BOX_UP, BOX_TILT = 0.06, 0.06, np.radians(10.0)
+BOX_ACROSS, BOX_UP, BOX_TILT = 0.06, 0.06, np.radians(10.0)   # policy clamp defaults (--box-across/-up/-tilt)
 # interaction zone: farther than ZONE from the calibrated axis the peg tool point stays FLOOR
 # above ON_TOP, so it can never head down beside the hole block (2026-10-04 incident); inside
 # it the peg may touch the block top / chamfer / rim (the force rules and the gear guard limit
 # that). episode.EpisodeMachine halts + intervenes if it gets below the rim outside anyway.
 ZONE, FLOOR = 0.025, 0.005                              # FLOOR covers the arm's ~0.2 s lag (2.4 mm overshoot seen live)
 RETRACT_SPEED = 0.03                                    # m/s pulling the peg out of the bore (insertion: 0.01)
+RESET_TRIES = 3                                          # a reset whose arm lags (> reach_lag after settle_timeout):
+                                                         # lift the peg clear, resample a new pair; FAULT after this many
+ALIGN_UNLOAD = 0.001                                     # m: an in-bore align first backs off this much (releases the bind)
+BACKOUT_STEP = 0.001                                     # m per tick (15 mm/s) a jammed peg's tip moves up the hole axis
+ALIGN_ROT = np.radians(2.0)                              # per tick it rolls back to the aligned orientation meanwhile
+SAFETY_MODES = ("policy", "expert")                      # safety halts only while these drive (user 2026-10-05): the
+                                                         # machine's own moves and resets are not halted (the IK solver
+                                                         # keeps the collision margins)
 GOOD_CLEAR = 0.003                                      # m: a "good state" has the tip at least this far above the rim
 QUICK_SETTLE = 0.1                                      # s pause after an intermediate reset move (teach: 0.3)
 HOLE_SHIFT_MAX = 0.006                                  # m: hole pushed sideways -> stop (resets too)
@@ -95,9 +104,11 @@ class Expert:
     2026-10-04 demos: open-loop first tries reached the rim with the hole still settling
     (0.6 mm/s, retries 0.08) and the peg +-1 mm off its command -- most second tries worked."""
 
-    def __init__(self, srv, a, off_mm):
+    def __init__(self, srv, a, off_mm, in_bore=False):
         """a: EXPERT_CFG-like (hover, hover_speed, insert_speed, settle_ticks, align_tol, hole_still,
-        align_gain, align_timeout); off_mm: the peg-tool (y, z) offset to insert at."""
+        align_gain, align_timeout); off_mm: the peg-tool (y, z) offset to insert at.
+        in_bore: the peg is already in the hole, aligned (a bind the machine straightened) -- go
+        straight to the insert from the measured depth, no hover / align."""
         self.srv, self.a = srv, a
         self.off_mm = np.asarray(off_mm, float)
         c, s_ = np.cos(np.radians(pht.ROLL)), np.sin(np.radians(pht.ROLL))
@@ -105,6 +116,8 @@ class Expert:
         self.corr = np.zeros(2)                             # hole-tool frame correction [m]
         self.phase, self.settled, self.n_int, self.k_align = "approach", 0, srv.em.interventions, 0
         self.s = pht.TOP + a.hover
+        if in_bore:
+            self.phase, self.s = "insert", srv.peg_in_hole(srv.io.ee("right"))[0]
         self.hole_hist = []
         self.seat_phase, self.seat_s, self.seat_k, self.seat_over, self.seat_contact = "go", None, 0, 0, None
 
@@ -188,6 +201,44 @@ class Expert:
 
 
 
+class LeftHoleFK:
+    """Hole tool point / axis (base_link) from LEFT-arm joint angles (the IK-scene MJCF): the
+    measured-minus-commanded difference is the hole movement the IK solver did NOT command --
+    the solver itself moves the hole arm away from the peg (its inflated collision volumes)."""
+
+    JOINTS = [f"arm_l_joint{i}" for i in range(1, 8)]
+
+    def __init__(self):
+        import mujoco
+        self.mj = mujoco
+        self.m = mujoco.MjModel.from_xml_path(pht.ReachCheck.XML)
+        self.d = mujoco.MjData(self.m)
+        self.site = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_SITE, "left_gripper_site")
+        jid = lambda n: mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_JOINT, n)     # noqa: E731
+        self.qadr = np.array([self.m.jnt_qposadr[jid(n)] for n in self.JOINTS])
+        self.lift = self.m.jnt_qposadr[jid("lift_joint")] if jid("lift_joint") >= 0 else None
+        self.sites = {k: (mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_SITE, f"{n}_gripper_site"),
+                          np.array([self.m.jnt_qposadr[jid(f"arm_{k}_joint{i}")] for i in range(1, 8)]))
+                      for k, n in (("l", "left"), ("r", "right"))}
+
+    def gripper(self, side, q, lift):
+        """Gripper site position (base_link) of arm `side` ("l" / "r") at joints q."""
+        sid, adr = self.sites[side]
+        self.d.qpos[adr] = q
+        if self.lift is not None:
+            self.d.qpos[self.lift] = lift
+        self.mj.mj_kinematics(self.m, self.d)
+        return self.d.site_xpos[sid].copy()
+
+    def hole(self, q, lift):
+        self.d.qpos[self.qadr] = q
+        if self.lift is not None:
+            self.d.qpos[self.lift] = lift
+        self.mj.mj_kinematics(self.m, self.d)
+        R = self.d.site_xmat[self.site].reshape(3, 3)
+        return self.d.site_xpos[self.site] + R @ pht.HOLE_TOOL[:3, 3], R @ pht.HOLE_TOOL[:3, 0]
+
+
 class HoleMoved(Exception):
     pass
 
@@ -241,18 +292,23 @@ class SerlServer:
         self.counts = {"delta": 0, "env_cmd": 0, "bad": 0, "frames": 0}
         self.last_pub, self.delta, self.delta_t = 0.0, None, 0.0
         self.running, self.paused, self.abort = False, False, False
-        self.watch = None                                 # (hole pos, axis) the hole must not leave during a retract
+        self.watch = None                                 # hole_drift() the hole must not leave during a retract
+        self.bottom = False                               # the tip in the bottom ramp (reward.at_bottom): no halts
+        if teach is not None:
+            teach.st.solver_ok = self.at_solver_command   # an arm lag the IK solver chose is no trip
+        self.left_fk = LeftHoleFK()
         self.j7_ref = float(io.effort[6]) if io.effort is not None else 0.0   # unloaded left j7 [mA]
         self.j7_since, self.retract_floor = None, None
         o = json.load(open(OFFSET_MODEL))["const"] if OFFSET_MODEL.exists() else [0.0, 0.0]
         self.set_offset(o)
         print(f"peg offset {o[0]:+.2f} {o[1]:+.2f} mm (peg tool y/z, {OFFSET_MODEL.name}): on-axis tests use it")
         self.next_pair = None                             # (hole EE, peg start rel) for the next reset only
-        self.expert, self.seat_done = None, False         # the machine intervention's Expert, this episode
+        self.expert, self.machine_done = None, False      # the machine intervention's Expert; its step done
         self.seat = None                                  # (offset, force, depth): seat_hole() in every reset
         self.seat_path = None                             # taught waypoints (peg_hole_waypoint_gui.py), before the press
         # episode starts: EnvCmd RESET params[0] (wire.RESET_*); retries from the last good state
         self.reset_mode, self.auto_reset, self.max_retries = wire.RESET_AUTO, False, 3
+        self.safety_retry = False                         # this episode is the one retry after a SAFETY end
         self.good_rel = None                              # last good state: commanded IK EE pose in the hole tool frame
         self.last_end = None                              # (reason, episode_id) of the last episode
         self.reset_kind, self.retry_count, self.parent_episode = 0, 0, 0
@@ -265,7 +321,8 @@ class SerlServer:
         self.raw_delta = None
         print("limit profiles: " + ", ".join(f"{a}: {f}" for a, (f, _, _) in self.profiles.items()))
         if teach is not None:
-            self.em = EpisodeMachine(success_depth=teach.a.push - 0.001)   # success = push - 1 mm (35 -> 34)
+            self.em = EpisodeMachine(reward_cfg=RewardConfig(profile=getattr(teach.a, "reward_profile", "shaped")),
+                                     success_depth=teach.a.push - 0.001)   # success = push - 1 mm (35 -> 34)
             inner = teach.st.on_tick
             teach.st.on_tick = lambda: (inner(), self.background())
 
@@ -424,10 +481,11 @@ class SerlServer:
         """Every 100 Hz control tick: keep RESET / IDLE / FAULT frames flowing at 15 Hz while
         the robot runs a blocking motion (the reset), keep reading commands, and stop a
         retract that pushes the hole."""
-        if self.watch is not None and self.sideways(self.watch) > HOLE_SHIFT_MAX:
+        if self.watch is not None and self.drift_sideways(self.watch) > HOLE_SHIFT_MAX:
             self.watch = None
             raise HoleMoved(f"hole pushed {HOLE_SHIFT_MAX * 1000:.0f}+ mm sideways")
-        if self.t is not None and self.state in (wire.FS_POLICY, wire.FS_INTERVENTION):
+        if self.t is not None and self.state in (wire.FS_POLICY, wire.FS_INTERVENTION) and self.em.mode in SAFETY_MODES \
+                and not self.bottom:                          # at the bottom of the bore force is expected
             self.guard()                                      # episodes only: resets press on purpose (user 2026-10-05)
         if self.state in (wire.FS_RESET, wire.FS_IDLE, wire.FS_FAULT) and time.monotonic() - self.last_pub >= 1.0 / HZ:
             self.poll_commands()
@@ -455,6 +513,42 @@ class SerlServer:
         H = self.io.ee("left") @ pht.HOLE_TOOL
         return H[:3, 3].copy(), H[:3, 0].copy()
 
+    def hole_drift(self):
+        """(uncommanded hole movement = hole from the measured left joints minus the hole from the
+        IK solver's commanded ones [m], axis). The solver publishes the left command only when it
+        changes: before the first one (fresh process, left arm untouched) it reads 0 -- a push
+        is seen from the first left command on."""
+        raw, cmd = self.io.raw_js, getattr(self.io, "cmd_q", {})
+        names = list(raw[1])
+        q = np.array([raw[2][names.index(n)] for n in LeftHoleFK.JOINTS])
+        lift = raw[2][names.index("lift_joint")]
+        p_meas, axis = self.left_fk.hole(q, lift)
+        q_cmd = np.array([cmd.get(n, np.nan) for n in LeftHoleFK.JOINTS])
+        if not np.all(np.isfinite(q_cmd)):
+            return np.zeros(3), axis
+        return p_meas - self.left_fk.hole(q_cmd, lift)[0], axis
+
+    def at_solver_command(self, arm):
+        """Is `arm` where the IK solver commanded it (gripper within reach_lag)? Then a goal it lags is
+        the solver's own choice -- go with it silently (user 2026-10-05). Unknown command -> False."""
+        raw, cmd = self.io.raw_js, getattr(self.io, "cmd_q", {})
+        side = "l" if arm == "left" else "r"
+        names = [f"arm_{side}_joint{i}" for i in range(1, 8)]
+        q_cmd = np.array([cmd.get(n, np.nan) for n in names])
+        if raw is None or not np.all(np.isfinite(q_cmd)):
+            return False
+        idx = list(raw[1])
+        q = np.array([raw[2][idx.index(n)] for n in names])
+        lift = raw[2][idx.index("lift_joint")]
+        err = np.linalg.norm(self.left_fk.gripper(side, q, lift) - self.left_fk.gripper(side, q_cmd, lift))
+        return bool(err <= self.t.a.reach_lag)
+
+    def drift_sideways(self, ref):
+        """How far the hole has been PUSHED across its axis since `ref` (a hole_drift()) [m]:
+        the IK solver's own moves of the hole arm do not count."""
+        d = self.hole_drift()[0] - ref[0]
+        return float(np.linalg.norm(d - (d @ ref[1]) * ref[1]))
+
     def sideways(self, ref):
         """How far the hole has moved across its axis since `ref` = (point, axis) [m]."""
         d = self.hole_now()[0] - ref[0]
@@ -477,8 +571,9 @@ class SerlServer:
         q = np.array([raw[2][idx[n]] for n in RIGHT])
         amps = np.array([raw[4][idx[n]] for n in RIGHT]) * effort.EFF_TO_A
         ins = {"depth": pht.TOP - s_real, "lateral": lat, "across": (lat, 0.0), "tilt_deg": tilt}
+        self.bottom = self.em.reward.at_bottom(ins)           # the bottom ramp: no halts there
         if not self.em.can_touch(ins):                        # contact impossible: re-zero the hole watch
-            self.hole_ref, self.j7_ref = self.hole_now(), float(self.io.effort[6])   # (and the gear guard)
+            self.hole_ref, self.j7_ref = self.hole_drift(), float(self.io.effort[6])   # (and the gear guard)
         return ins, q, amps, raw[2][idx["lift_joint"]], s_real, s_cmd
 
     def site_cmd(self):
@@ -499,8 +594,11 @@ class SerlServer:
         T_l = self.io.ee("left")
         H = T_l @ pht.HOLE_TOOL
         R_ref = (H @ phs.T_from([0, 0, 0], Rot.from_euler("x", pht.ROLL, degrees=True).as_matrix()))[:3, :3]
-        box = SafetyBox(H, [pht.TOP - self.t.a.push - 0.003, -BOX_ACROSS, -BOX_ACROSS],
-                        [pht.TOP + BOX_UP, BOX_ACROSS, BOX_ACROSS], [BOX_TILT] * 3, R_ref)
+        a = self.t.a
+        across = getattr(a, "box_across", BOX_ACROSS)
+        box = SafetyBox(H, [pht.TOP - a.push - 0.003, -across, -across],
+                        [pht.TOP + getattr(a, "box_up", BOX_UP), across, across],
+                        [np.radians(a.box_tilt) if hasattr(a, "box_tilt") else BOX_TILT] * 3, R_ref)
         T_peg, hit = box.clamp(T_peg)
         self.clamped = bool(np.any(hit))
         p = np.linalg.inv(H) @ np.r_[T_peg[:3, 3], 1.0]                   # x = height on the axis
@@ -518,26 +616,35 @@ class SerlServer:
         """RESET frames while the teach tool resets; -> True when the next episode starts."""
         self.state, self.reason, self.reward, self.action = wire.FS_RESET, wire.TR_NONE, 0.0, np.zeros(6)
         self.info, self.T_cmd, self.expert = {}, None, None
+        self.align_goal, self.trace_phase = None, None
         retry = self.retry_wanted()
-        try:
-            self.retract()
-            self.j7_ref, self.j7_since = float(self.io.effort[6]), None        # peg clear: unloaded reference
-            if retry:
-                ok = self.retry_start()
-            elif self.seat is None:
-                ok = self.t.hw_reset(self.start_pair())
-            else:
-                # the hole moves with the peg riding above it (no trip to the peg start and back): seat
-                # the hole, THEN go to the start once
-                go_start, self.t.go_start = self.t.go_start, lambda tries=10: True
-                try:
+        for attempt in range(RESET_TRIES):
+            try:
+                self.retract()
+                self.j7_ref, self.j7_since = float(self.io.effort[6]), None    # peg clear: unloaded reference
+                if retry:
+                    ok = self.retry_start()
+                elif self.seat is None:
                     ok = self.t.hw_reset(self.start_pair())
-                finally:
-                    self.t.go_start = go_start
-                ok = ok and self.seat_hole() and self.t.go_start()
-        except (phr.LagTrip, HoleMoved, GuardTrip) as e:
-            print(f"reset stopped: {e}")
-            ok = False
+                else:
+                    # the hole moves with the peg riding above it (no trip to the peg start and back): seat
+                    # the hole, THEN go to the start once
+                    go_start, self.t.go_start = self.t.go_start, lambda tries=10: True
+                    try:
+                        ok = self.t.hw_reset(self.start_pair())
+                    finally:
+                        self.t.go_start = go_start
+                    ok = ok and self.seat_hole() and self.t.go_start()
+            except (phr.LagTrip, HoleMoved, GuardTrip) as e:
+                print(f"reset stopped: {e}")
+                ok = False
+            if ok or attempt == RESET_TRIES - 1:
+                break
+            # not fatal (user 2026-10-05): an arm that can't follow is mostly the IK solver keeping a
+            # collision margin -- lift the peg clear, then a new pair
+            print(f"  reset attempt {attempt + 1} of {RESET_TRIES} failed: peg up, resampling a new pair")
+            self.lift_clear()
+            retry = False
         if not ok:
             self.watch, self.state, self.running = None, wire.FS_FAULT, False
             print("reset failed: FAULT, holding (check the robot, then EnvCmd RESET)")
@@ -548,8 +655,10 @@ class SerlServer:
         self.t.take_right()
         if retry:
             self.reset_kind, self.retry_count, self.parent_episode = 1, self.retry_count + 1, self.last_end[1]
+            self.safety_retry = self.last_end[0] == wire.TR_SAFETY
         else:
             self.reset_kind, self.retry_count, self.parent_episode = 0, 0, 0
+            self.safety_retry = False
         self.episode_id += 1
         self.step = 0
         self.T_cmd = self.command_site(self.site_cmd())
@@ -558,7 +667,7 @@ class SerlServer:
         self.block = pht.BlockDetector(rim_s=pht.TOP_RECORDED)
         self.edge = pht.EdgeForce(pht.TOP, self.t.a.edge_force, hard=self.t.a.hard_edge)
         self.e0 = self.io.effort.copy()
-        self.hole_ref, self.j7_ref = self.hole_now(), float(self.io.effort[6])
+        self.hole_ref, self.j7_ref = self.hole_drift(), float(self.io.effort[6])
         self.t0 = time.monotonic()
         self.state, self.action = wire.FS_POLICY, np.zeros(6)
         self.raw_delta = None
@@ -574,8 +683,10 @@ class SerlServer:
         if self.next_pair is not None or self.last_end is None or self.good_rel is None:
             return False                                  # an explicit pair (recorder), or nothing to retry
         reason = self.last_end[0]
-        if reason in (wire.TR_SAFETY, wire.TR_ABORT):     # hole pose not trusted / stopped by hand
+        if reason == wire.TR_ABORT or self.safety_retry:  # stopped by hand / the last chance after a SAFETY used
             return False
+        if reason == wire.TR_SAFETY:                      # one more chance at this pose (the retry re-seats
+            return self.reset_mode != wire.RESET_RANDOM   # the hole), then a new one
         if self.reset_mode == wire.RESET_RETRY:
             return True
         return (self.reset_mode == wire.RESET_AUTO and reason in wire.TR_RETRY
@@ -613,10 +724,10 @@ class SerlServer:
         self.state = wire.FS_RESET
         try:
             self.retract()
-            self.state = wire.FS_IDLE
-        except (phr.LagTrip, HoleMoved, GuardTrip) as e:
-            print(f"pull-out after the episode stopped: {e}: FAULT")
-            self.watch, self.state = None, wire.FS_FAULT
+        except (phr.LagTrip, HoleMoved, GuardTrip) as e:      # not fatal: the next reset retracts again
+            print(f"pull-out after the episode stopped: {e}: peg up, the next reset takes over")
+            self.lift_clear()
+        self.state = wire.FS_IDLE
         self.running = False
 
     def seat_hole(self):
@@ -778,6 +889,16 @@ class SerlServer:
                 return hole_ee, peg_rel
         return None
 
+    def lift_clear(self, up=0.03):
+        """After a lag trip: the peg straight up in base z by `up` from where it really is, no lag check."""
+        T = self.io.ee("right").copy()
+        T[:3, 3] += [0.0, 0.0, up]
+        try:
+            self.t.st.move("right", T, self.t.a.move_speed, None, anchor=None)
+            self.t.st.hold(0.5, None)
+        except phr.LagTrip as e:
+            print(f"  lift after the trip: {e}")
+
     def retract(self):
         """Peg straight up the hole axis (keeping its offset) until its tool point is CLEAR
         above ON_TOP, with the hole watched: never sideways while it can touch the block."""
@@ -792,7 +913,6 @@ class SerlServer:
         # whole 54 mm at --speed took 5.9 s of every reset
         in_bore = min(rise, max(0.0, rise - self.t.a.clear + 0.002))
         legs = [(in_bore, RETRACT_SPEED), (rise, self.t.a.move_speed)] if in_bore > 0.0 else [(rise, self.t.a.move_speed)]
-        self.watch = self.hole_now()
         self.retract_floor = abs(float(self.io.effort[6]) - self.j7_ref)
         try:
             for k, (up, speed) in enumerate(legs):
@@ -803,13 +923,58 @@ class SerlServer:
         finally:
             self.watch, self.retract_floor = None, None
 
-    def trace_target(self):
-        """Where the machine's trace-back goes: the last policy pose near the hole top, or (none
-        yet) the peg aligned on the calibrated axis just above the rim."""
-        if self.em.restore is not None:
-            return self.em.restore
-        off = phs.T_from([0.0, *(self.offset_mm / 1000.0)], np.eye(3))
-        return self.t.peg_target(pht.TOP + self.em.cfg.clear, off)[0] @ self.t.st.arms["right"].map
+    def peg_tool(self, T_site):
+        """Peg tool pose (base_link) of an IK-site pose of the right arm."""
+        return T_site @ np.linalg.inv(self.t.st.arms["right"].map) @ pht.PEG_TOOL
+
+    def site_of_tool(self, T_tool):
+        return T_tool @ np.linalg.inv(pht.PEG_TOOL) @ self.t.st.arms["right"].map
+
+    def align_delta(self):
+        """JAM / RIM intervention, first step: roll the peg back to the aligned orientation (the
+        expert's) about its tip while the tip moves up the hole axis, from where the peg REALLY is
+        (measured: in a jam the command is mm deeper -- live 2026-10-05, working from the command
+        pushed it 2-6 mm deeper at 10-35 N), until aligned and the tip is CLEAR. -> (delta, done)"""
+        H = self.io.ee("left") @ pht.HOLE_TOOL
+        T_meas = self.io.ee("right") @ pht.PEG_TOOL
+        if self.align_goal is None:
+            self.align_goal = [T_meas.copy(), 0.0]               # (measured peg tool pose at the jam, risen)
+        T0, up = self.align_goal
+        R_al = (self.t.peg_target(pht.TOP)[0] @ pht.PEG_TOOL)[:3, :3]
+        T_cmd = self.peg_tool(self.T_cmd)
+        rv = Rot.from_matrix(R_al @ T_cmd[:3, :3].T).as_rotvec()
+        aligned = np.linalg.norm(rv) < np.radians(0.5)
+        if self.em.align_in_bore:                               # a bind inside the hole: unload, straighten, stay in
+            if aligned and up >= ALIGN_UNLOAD:
+                return np.zeros(6), True
+        elif aligned and self.peg_in_hole(self.io.ee("right"))[0] >= pht.TOP + self.em.cfg.clear:
+            return np.zeros(6), True
+        if not (self.em.align_in_bore and up >= ALIGN_UNLOAD):
+            self.align_goal[1] = up = up + BACKOUT_STEP
+        T_new = np.eye(4)
+        n = np.linalg.norm(rv)
+        T_new[:3, :3] = (Rot.from_rotvec(rv * min(1.0, ALIGN_ROT / n)).as_matrix() if n > 1e-9 else np.eye(3)) @ T_cmd[:3, :3]
+        T_new[:3, 3] = T0[:3, 3] + up * H[:3, 0]                # the tip: up the hole axis from where it really was
+        return clip_delta(delta_between(self.T_cmd, self.site_of_tool(T_new)), MAX_TRANS, MAX_ROT), False
+
+    def trace_delta(self):
+        """BIND / BLOCKED / OFF_AXIS intervention after the seat: the peg back to the episode's saved
+        pose (the last good state, kept relative to the live hole), via 10 mm above it on the axis
+        (as retry_start). -> (delta, done)"""
+        H = self.io.ee("left") @ pht.HOLE_TOOL
+        goal = H @ self.good_rel
+        if self.trace_phase is None:
+            self.trace_phase = "above"
+        if self.trace_phase == "above":
+            T = goal.copy()
+            T[:3, 3] += 0.01 * H[:3, 0]
+            if pose_error(self.T_cmd, T)[0] < 5e-4:
+                self.trace_phase = "down"
+            return clip_delta(delta_between(self.T_cmd, T), self.t.a.move_speed / HZ, MAX_ROT), False
+        err = pose_error(self.T_cmd, goal)
+        if err[0] < 5e-4 and err[1] < np.radians(0.5):
+            return np.zeros(6), True
+        return clip_delta(delta_between(self.T_cmd, goal), self.t.a.speed / HZ, MAX_ROT), False
 
     def episode_tick(self):
         """One 15 Hz frame of an episode: act (policy or machine), let the robot move for the
@@ -837,18 +1002,20 @@ class SerlServer:
         elif mode == "pull_out":
             d = self.em.pull_out_delta((self.io.ee("left") @ pht.HOLE_TOOL)[:3, 0])
             self.raw_delta = None
-        elif mode in ("seat", "expert"):                       # SERL machine intervention: re-seat, then the expert
+        elif mode in ("seat", "expert"):                       # SERL machine intervention: re-seat, the expert
             if self.expert is None:
-                self.expert = Expert(self, EXPERT_CFG, self.offset_mm)
-                print(f"  step {self.step}: the machine re-seats the hole, then the expert takes over")
+                self.expert = Expert(self, EXPERT_CFG, self.offset_mm,
+                                     in_bore=self.em.align_in_bore and mode == "expert")
             if mode == "seat":
-                d, self.seat_done = self.expert.seat_delta()
+                d, self.machine_done = self.expert.seat_delta()
             else:
                 d = self.expert.delta()
             self.raw_delta = None
+        elif mode == "align":
+            d, self.machine_done = self.align_delta()
+            self.raw_delta = None
         else:                                                 # trace_back
-            target = self.trace_target()
-            d = self.em.toward_delta(self.T_cmd, target)
+            d, self.machine_done = self.trace_delta()
             self.raw_delta = None
         self.T_cmd = self.command_site(apply_delta(self.T_cmd, d))
         self.action = d
@@ -866,12 +1033,13 @@ class SerlServer:
             self.good_rel = np.linalg.inv(self.io.ee("left") @ pht.HOLE_TOOL) @ self.T_cmd
         now = time.monotonic() - self.t0
         blocked = self.block.update(now, s_real, s_cmd) is not None
-        safety = tripped is not None or self.edge.update(now, s_real, self.io.raw_js) == "edge_hard" or \
-            abs(self.io.effort[6] - self.e0[6]) > self.t.a.hard_j7 or self.abort
-        arrived = (mode == "trace_back" and all(e < tol for e, tol in zip(
-            pose_error(self.T_cmd, self.trace_target()), (0.001, np.radians(1.0))))) or \
-            (mode == "seat" and self.seat_done)
-        hole_shift, dj7 = self.sideways(self.hole_ref), abs(float(self.io.effort[6]) - self.j7_ref)
+        checks = mode in SAFETY_MODES and not self.bottom     # no halts while the machine moves / at the bottom
+        edge_hard = self.edge.update(now, s_real, self.io.raw_js) == "edge_hard"
+        safety = tripped is not None or self.abort or (checks and (
+            edge_hard or abs(self.io.effort[6] - self.e0[6]) > self.t.a.hard_j7))
+        arrived = mode in ("align", "seat", "trace_back") and self.machine_done
+        hole_shift = self.drift_sideways(self.hole_ref) if checks else 0.0
+        dj7 = abs(float(self.io.effort[6]) - self.j7_ref)
         r = self.em.tick(period, ins, q, amps, lift, self.T_cmd, blocked=blocked, safety=safety, arrived=arrived,
                          hole_shift=hole_shift, dj7=dj7)
         if self.abort and r["frame_state"] == wire.FS_TERMINATED:
@@ -920,7 +1088,9 @@ class SerlServer:
 def add_episode_args(ap):
     ap.add_argument("--failure-mode", choices=("terminate", "intervene"), default="terminate",
                     help="terminate: a binding / off-axis / blocked trigger ends the episode (fail penalty) and the "
-                         "next RESET retries from the last good state; intervene: machine pull-out, same episode")
+                         "next RESET retries from the last good state; intervene: any policy failure -> machine takeover, "
+                         "same episode (JAM/RIM: align + out + expert; BIND/BLOCKED/OFF_AXIS: out + seat + "
+                         "saved pose + expert)")
     ap.add_argument("--auto-reset", action="store_true",
                     help="reset by itself after every episode (default: pull out, then wait for EnvCmd RESET)")
     ap.add_argument("--max-retries", type=int, default=3, help="RESET AUTO retries of one pair before a new one")

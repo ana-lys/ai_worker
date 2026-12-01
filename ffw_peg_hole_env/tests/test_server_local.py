@@ -7,7 +7,7 @@ axis = base +z, and the push-back force is scripted (7.5 N whenever the tip is b
 more than 1.5 mm off the axis, i.e. binding). A real ZMQ client talks to it on localhost, the
 way a HIL-SERL client would, and checks the episode protocol:
 
-  1. RESET AUTO -> new pair; straight down off the axis -> TERMINATED BIND, negative reward
+  1. RESET AUTO -> new pair; straight down off the axis -> TERMINATED BIND, priced in the hole
   2. the server pulls the peg out by itself and waits (IDLE)
   3. RESET AUTO -> a retry (reset_kind 1, parent = 1) starting at the last good state
      (tip >= 3 mm above the rim, where episode 1 left it); align + insert -> SUCCESS
@@ -15,7 +15,15 @@ way a HIL-SERL client would, and checks the episode protocol:
   5. fail it 4 times -> 3 retries, then a new pair (the retry cap)
   6. RESET RANDOM after a failure -> new pair
   7. --failure-mode intervene: the same binding -> the policy's frame gets the fail penalty, the
-     machine pulls out and the expert (the demo recorder's) inserts: INTERVENTION frames, SUCCESS
+     machine pulls out, re-seats, goes back to the saved pose and the expert (the demo recorder's)
+     inserts: INTERVENTION frames, SUCCESS
+  8. --failure-mode intervene: a tilted peg jams (12 N) -> no TERMINATED JAM: the machine backs it
+     out along its own axis, the expert inserts: SUCCESS
+  9. SAFETY (the hole shoved 7 mm sideways) -> RESET AUTO retries the same pair once; SAFETY again
+     -> RESET AUTO gives a new pair
+ 10. --failure-mode intervene: the policy idles 20 s -> TIMEOUT is not the end: -0.1 on its last
+     frame, the expert inserts: SUCCESS
+  12. a reset whose arm lags (LagTrip) -> lift, resample a new pair, the episode starts; 3 in a row -> FAULT
   every frame: type 14, no NaN; step 0 has action 0.
 
   source /opt/ros/jazzy/setup.bash   # the server imports rclpy / the gateway module
@@ -96,6 +104,9 @@ class FakeStreamer:
     def settle(self, *_):
         self._sync()
 
+    def hold(self, *_):
+        self._sync()
+
 
 class FakeTeach:
     """The parts of peg_hole_teach.Teach the server uses."""
@@ -108,6 +119,7 @@ class FakeTeach:
         self.rng = np.random.default_rng(0)
         self.start_lateral = 0.008               # every new pair: the peg 8 mm off the axis, 30 mm up
         self.new_pairs = 0
+        self.lag_trips = 0                       # the next hw_reset calls raise a LagTrip (an arm that lags)
 
     peg_target = pht.Teach.peg_target
 
@@ -126,6 +138,9 @@ class FakeTeach:
         self.st.move("right", T, speed, None)
 
     def hw_reset(self, pair=None):
+        if self.lag_trips > 0:
+            self.lag_trips -= 1
+            raise phr.LagTrip("left", 0.0194)
         self.new_pairs += 1
         T, _ = self.peg_target(pht.TOP + 0.03, phs.T_from([0.0, self.start_lateral, 0.0], np.eye(3)))
         self.move_right(T, self.a.move_speed, "reset_peg")
@@ -136,12 +151,14 @@ class FakeTeach:
 
 
 def scripted_force(srv):
-    """Binding: 7.5 N with the tip below the rim > 1.5 mm off the axis (the BIND rule is 7 N x 2)."""
+    """Binding: 7.5 N with the tip below the rim > 1.5 mm off the axis (the BIND rule is 7 N x 2).
+    Jamming: 12 N with the tip 4 mm in and the peg tilted > 1 deg (the JAM rule is 10 N)."""
     rw = srv.em.reward
 
     def f(ins, q, amps, lift):
         rw.ref, rw.f_axial = 0.0, 0.0
-        rw.push_back = 7.5 if ins["depth"] > 0.0005 and ins["lateral"] > 0.0015 else 0.0
+        rw.push_back = 12.0 if ins["depth"] > 0.004 and ins["tilt_deg"] > 1.0 else \
+            7.5 if ins["depth"] > 0.0005 and ins["lateral"] > 0.0015 else 0.0
         return rw.push_back
     return f
 
@@ -190,7 +207,7 @@ class Client:
                 sent = None                                   # the machine drives: nothing of ours to pair
             if sent is not None and tag["frame_state"] in (wire.FS_POLICY, wire.FS_TERMINATED):
                 self.pairs += 1
-                self.paired += bool(np.allclose(tag["action"], np.clip(sent, -S.MAX_TRANS, S.MAX_TRANS)[:6], atol=1e-9))
+                self.paired += bool(np.allclose(tag["action"], S.clip_delta(sent, S.MAX_TRANS, S.MAX_ROT), atol=1e-9))
             if tag["frame_state"] == wire.FS_TERMINATED:
                 end_tag, end_priv = tag, priv
                 break
@@ -214,6 +231,13 @@ def insert(priv):
     return (float(np.clip(ez, -0.004, 0.004)), float(np.clip(-ey, -0.004, 0.004)), dz, 0.0, 0.0, 0.0)
 
 
+def tilted_insert(priv):
+    """3 deg about base x first, then align and go down: jams in the bore."""
+    if priv["tilt"] < 3.0:
+        return (0.0, 0.0, 0.0, np.radians(1.0), 0.0, 0.0)
+    return insert(priv)
+
+
 def main():
     io = FakeIo()
     t = FakeTeach(io)
@@ -230,8 +254,9 @@ def main():
     check("1 RESET AUTO (nothing before): new pair, step 0 action 0",
           p0["reset_kind"] == 0 and np.allclose(t0["action"], 0) and t.new_pairs == 1)
     end, endp, idle = c.episode(down)
-    check(f"1 straight down 8 mm off the axis: TERMINATED BIND, negative reward ({end['reward']:+.3f})",
-          end["reason"] == wire.TR_BIND and end["reward"] < -0.4 and endp["r_fail"] < -0.4)
+    want = srv.em.reward.fail_value({"depth": endp["depth"], "lateral": endp["lateral"]}, endp["push_back"])
+    check(f"1 straight down 8 mm off the axis: TERMINATED BIND, priced in the hole ({endp['r_fail']:+.3f})",
+          end["reason"] == wire.TR_BIND and abs(endp["r_fail"] - want) < 1e-6 and endp["r_fail"] < 1.0)
     check(f"2 the server pulled the peg out by itself and waits: IDLE, tip {-idle['depth'] * 1000:.1f} mm above the rim",
           idle["depth"] < -0.015)
     ep1 = end["episode_id"]
@@ -280,11 +305,118 @@ def main():
         r_trig = c.trace[k_int - 1][1]
         modes = {int(x[3]) for x in c.trace[k_int:-1]}
         n_int = len(st) - 1 - k_int
+        seq = [int(x[3]) for x in c.trace[k_int - 1:-1]]
+        seq = [m for k, m in enumerate(seq) if k == 0 or m != seq[k - 1]]
+        M = wire.MODE_CODES
         check(f"7 the policy's last frame (the bad state) carries the fail penalty ({r_trig:+.3f}); the machine's "
-              f"{n_int} frames move it (modes {sorted(modes)} = pull_out, expert)",
-              r_trig < -0.4 and modes <= {wire.MODE_CODES["pull_out"], wire.MODE_CODES["seat"], wire.MODE_CODES["expert"]}
+              f"{n_int} frames move it (modes {seq} = pull_out, seat, trace_back, expert)",
+              r_trig < 1.0 and seq == [M["pull_out"], M["seat"], M["trace_back"], M["expert"]]
               and np.mean([np.abs(x[2]).max() > 0 for x in c.trace[k_int:-1]]) > 0.8)
         check(f"7 the episode ends with the success reward ({end['reward']:+.3f})", end["reward"] > 0.9)
+
+    # 8 -- intervene on a JAM: align, out, the expert
+    c.reset(wire.RESET_RANDOM)
+    end, endp, _ = c.episode(tilted_insert)
+    st = [x[0] for x in c.trace]
+    k_int = st.index(wire.FS_INTERVENTION) if wire.FS_INTERVENTION in st else None
+    check(f"8 intervene: a tilted jam -> INTERVENTION frames, then SUCCESS in the same episode "
+          f"({wire.TR_NAMES[end['reason']]})",
+          k_int is not None and end["reason"] == wire.TR_SUCCESS and endp["interventions"] == 1
+          and all(x == wire.FS_INTERVENTION for x in st[k_int:-1]))
+    if k_int is not None:
+        seq = [int(x[3]) for x in c.trace[k_int - 1:-1]]
+        seq = [m for k, m in enumerate(seq) if k == 0 or m != seq[k - 1]]
+        M = wire.MODE_CODES
+        check(f"8 the jam frame carries the fail penalty ({c.trace[k_int - 1][1]:+.3f}); in the bore: modes {seq} = "
+              f"align, expert (no pull-out, no seat, no saved pose)",
+              c.trace[k_int - 1][1] < 1.0 and seq == [M["align"], M["expert"]])
+    # 9 -- SAFETY: one more chance at the same pair, then a new one
+    shoved, edge_force = [0], pht.EdgeForce                 # a hardware guard: the hard edge trips on tick 3
+    pht.EdgeForce = lambda *a, **k: types.SimpleNamespace(update=lambda *a: "edge_hard" if shoved[0] >= 3 else None)
+
+    def shove(_priv):
+        shoved[0] += 1
+        return (0.0,) * 6
+    c.reset(wire.RESET_RANDOM)
+    n0 = t.new_pairs
+    end1, _, _ = c.episode(shove)
+    shoved[0] = 0
+    p1, _ = c.reset(wire.RESET_AUTO)
+    end2, _, _ = c.episode(shove)
+    shoved[0] = -10 ** 6
+    pht.EdgeForce = edge_force
+    p2, _ = c.reset(wire.RESET_AUTO)
+    check(f"9 SAFETY -> retry of the same pair (kind {p1['reset_kind']:.0f}); SAFETY again -> new pair "
+          f"(kind {p2['reset_kind']:.0f})",
+          end1["reason"] == wire.TR_SAFETY and end2["reason"] == wire.TR_SAFETY and p1["reset_kind"] == 1
+          and t.new_pairs == n0 + 1 and p2["reset_kind"] == 0)
+
+    # 10 -- intervene: the policy's TIMEOUT -> the expert, -0.1
+    end, endp, _ = c.episode(lambda _p: (0.0,) * 6)
+    st = [x[0] for x in c.trace]
+    k_int = st.index(wire.FS_INTERVENTION) if wire.FS_INTERVENTION in st else None
+    check(f"10 intervene: the policy idles 20 s -> {k_int} POLICY frames, the last "
+          f"{c.trace[k_int - 1][1] if k_int else 0:+.3f}; the expert inserts: {wire.TR_NAMES[end['reason']]}",
+          k_int is not None and abs(c.trace[k_int - 1][1] - srv.em.cfg.timeout_penalty
+                                    - srv.em.reward.cfg.r_alive) < 0.01
+          and end["reason"] == wire.TR_SUCCESS and endp["interventions"] == 1)
+
+    # 11 -- the hole watch counts only movement the IK solver did not command
+    fk, names = srv.left_fk, list(io.raw_js[1])
+    q0 = np.array([0.3, 0.2, 0.1, -1.2, 0.0, 0.4, 0.0])
+    def set_js(q_meas, q_cmd):
+        pos = list(io.raw_js[2])
+        for n, v in zip(S.LeftHoleFK.JOINTS, q_meas):
+            pos[names.index(n)] = v
+        io.raw_js = (io.raw_js[0], io.raw_js[1], pos, io.raw_js[3], io.raw_js[4])
+        io.cmd_q = dict(zip(S.LeftHoleFK.JOINTS, q_cmd))
+    set_js(q0, q0)
+    ref = srv.hole_drift()
+    q1 = q0 + np.radians([5.0, -3.0, 2.0, 4.0, 0.0, 3.0, 0.0])            # the solver moves the hole arm
+    moved = np.linalg.norm(fk.hole(q1, -0.3)[0] - fk.hole(q0, -0.3)[0]) * 1000
+    set_js(q1, q1)
+    commanded = srv.drift_sideways(ref) * 1000
+    set_js(q1 + np.radians([1.5, 0, 0, 0, 0, 0, 0]), q1)                   # pushed: joint 1 off its command
+    pushed = srv.drift_sideways(ref) * 1000
+    check(f"11 hole watch: the solver moving the hole {moved:.0f} mm reads {commanded:.2f} mm; "
+          f"a joint pushed 1.5 deg off its command reads {pushed:.1f} mm",
+          moved > 20 and commanded < 0.1 and pushed > 3)
+    io.cmd_q = dict.fromkeys(S.LeftHoleFK.JOINTS, float("nan"))          # fresh process: no left command yet
+    ref = srv.hole_drift()
+    set_js(q1, q1)                                                          # ... then the first one arrives
+    first = srv.drift_sideways(ref) * 1000
+    check(f"11 no left command yet, then the first: {first:.2f} mm (no false trip)", first < 0.1)
+    # an arm lag the IK solver chose (the arm at the solver's command) is no trip
+    names_r = [f"arm_r_joint{i}" for i in range(1, 8)]
+    qr = np.array([0.2, -0.3, 0.1, -1.0, 0.0, 0.3, 0.0])
+    pos = list(io.raw_js[2])
+    for n, v in zip(names_r, qr):
+        pos[names.index(n)] = v
+    io.raw_js = (io.raw_js[0], io.raw_js[1], pos, io.raw_js[3], io.raw_js[4])
+    io.cmd_q.update(zip(names_r, qr + np.radians([0.5, 0, 0, 0, 0, 0, 0])))
+    at_cmd = srv.at_solver_command("right")
+    io.cmd_q.update(zip(names_r, qr + np.radians([8.0, 0, 0, 0, 0, 0, 0])))
+    off_cmd = srv.at_solver_command("right")
+    io.cmd_q.update(dict.fromkeys(names_r, float("nan")))
+    check(f"11 lag check: arm at the solver's command -> ignored ({at_cmd}); 8 deg off it -> a real lag "
+          f"({not off_cmd}); no command yet -> a real lag ({not srv.at_solver_command('right')})",
+          at_cmd and not off_cmd and not srv.at_solver_command("right"))
+    del io.cmd_q
+
+    # 12 -- reset lag trips are not fatal: resample; FAULT only after RESET_TRIES in a row
+    srv.em.cfg.failure_mode = "terminate"
+    n0, t.lag_trips = t.new_pairs, 1
+    p, _ = c.reset(wire.RESET_RANDOM)
+    check(f"12 one reset lag trip -> resampled, the episode starts (new pairs +{t.new_pairs - n0})",
+          p["reset_kind"] == 0 and t.new_pairs == n0 + 1 and srv.state == wire.FS_POLICY)
+    c.episode(down)
+    t.lag_trips = S.RESET_TRIES
+    c.pub.send(wire.encode_env_cmd(wire.RESET, params=(float(wire.RESET_RANDOM),) + (0.0,) * 7))
+    t_end = time.time() + 10
+    while srv.state != wire.FS_FAULT and time.time() < t_end:
+        c.recv()
+    check(f"12 {S.RESET_TRIES} reset lag trips in a row -> FAULT", srv.state == wire.FS_FAULT)
+
     check(f"every frame type {wire.MSG_FRAME}, finite ({c.frames} frames)", c.bad_frames == 0 and c.frames > 100)
     check(f"lockstep: frame k+1's tag.action is the client's reply to frame k ({c.paired}/{c.pairs})",
           c.pairs > 50 and c.paired == c.pairs)

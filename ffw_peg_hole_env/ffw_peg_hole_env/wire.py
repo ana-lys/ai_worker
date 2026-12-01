@@ -114,7 +114,8 @@ TR_NONE, TR_SUCCESS, TR_JAM, TR_RIM, TR_BLOCKED, TR_TIMEOUT, TR_SAFETY, TR_INTER
     TR_BIND = range(11)
 TR_NAMES = ["NONE", "SUCCESS", "JAM", "RIM", "BLOCKED", "TIMEOUT", "SAFETY", "INTERVENTIONS", "ABORT", "OFF_AXIS",
             "BIND"]
-# failures a RESET_AUTO retries from the last good state (local mistakes; SAFETY / TIMEOUT / ABORT get a new pair)
+# failures a RESET_AUTO retries from the last good state (local mistakes; TIMEOUT / ABORT get a new pair;
+# SAFETY gets one retry of the same pair, then a new one)
 TR_RETRY = (TR_JAM, TR_RIM, TR_BLOCKED, TR_INTERVENTIONS, TR_OFF_AXIS, TR_BIND)
 # EnvStatus.backend
 BACKEND_SIM, BACKEND_REAL = 0, 1
@@ -185,9 +186,9 @@ PRIV_FIELDS = (
     ("delta_age", 1, "s since the newest policy delta arrived, capped at 10 (10 = none yet)"),
     ("clamped", 1, "1 = the server's box / above-rim clamp changed the command this tick"),
     # env flags / episode state
-    ("mode", 1, "who drives the NEXT tick: 0 idle, 1 policy, 2 pull_out (machine), 4 reset, 5 fault, "
-                "6 expert (machine intervention to the goal), 7 seat (machine re-seats the hole first); "
-                "3 trace_back retired"),
+    ("mode", 1, "who drives the NEXT tick: 0 idle, 1 policy, 2 pull_out (machine), 3 trace_back (machine: "
+                "the peg back to the saved pose), 4 reset, 5 fault, 6 expert (machine intervention to the goal), "
+                "7 seat (machine re-seats the hole), 8 align (machine: roll a jammed peg back to aligned, tip up)"),
     ("interventions", 1, "machine interventions so far this episode (--failure-mode intervene only)"),
     ("reset_kind", 1, "how this episode started: 0 a new random pair, 1 a retry from the parent's good state"),
     ("retry_count", 1, "retries of this hole / peg pair so far (0 = a new pair)"),
@@ -200,7 +201,8 @@ PRIV_FIELDS = (
     ("rim_strike", 1, "1 = the failure was a rim strike"),
     ("blocked", 1, "1 = blocked progress (command descends, peg does not)"),
     ("safety", 1, "1 = live safety stop this tick (gear guard, hard edge, left j7, hole pushed)"),
-    ("hole_shift", 1, "hole moved sideways since the peg was last clear, m"),
+    ("hole_shift", 1, "hole PUSHED sideways since the peg was last clear (measured minus the IK solver's "
+                       "commanded hole arm), m"),
     ("j7_left_change", 1, "|left j7 current change| since the peg was last clear, mA (gear guard input)"),
     ("limit_frame_ok", 2, "1 = peg_hole_frame_r / _l found on TF (obs limit_* valid)"),
     ("image_age", 2, "s between receiving the right / left wrist image and this frame, capped at 10 (10 = none)"),
@@ -214,7 +216,8 @@ PRIV_N = sum(n for _, n, _ in PRIV_FIELDS)
 _OBS_V = struct.Struct("<%dd" % OBS_N)
 _PRIV_V = struct.Struct("<%dd" % PRIV_N)
 FRAME_BYTES = _HEADER.size + _OBS_V.size + _PRIV_V.size + _TAG.size
-MODE_CODES = {"idle": 0, "policy": 1, "pull_out": 2, "trace_back": 3, "reset": 4, "fault": 5, "expert": 6, "seat": 7}
+MODE_CODES = {"idle": 0, "policy": 1, "pull_out": 2, "trace_back": 3, "reset": 4, "fault": 5, "expert": 6, "seat": 7,
+              "align": 8}
 
 
 def _offsets(fields):

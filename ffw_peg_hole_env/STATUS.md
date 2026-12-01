@@ -24,11 +24,18 @@ Details: `SERL_INTERFACE.md` (the contract), `FRAME.md` (fields), `CLIENT_NOTICE
     > 5 mm under the top, > 2.5 cm off the axis), BLOCKED: all retry the same pair from the **last
     good state** (≥ 3 mm above the rim, measured and commanded), at most 3 retries.
   - TIMEOUT (20 s): truncated, not terminal, and gets a new pair.
-  - SUCCESS = tip ≥ push − 1 mm (29 mm now), ≤ 2 mm off the axis.
-- **`--failure-mode intervene`** is a SERL intervention: the policy's bad frame gets the fail
-  penalty, then the machine pulls out (mode 2), re-seats the hole with the edge press (mode 7), and
-  the expert inserts (mode 6). These are INTERVENTION frames (`is_intervention=True`), +10 s on the
-  timeout.
+  - SUCCESS = tip ≥ push − 1 mm (29 mm now), ≤ 5 mm off the axis (measured). At the bottom (from
+    28.5 mm) force is weighted down (1 → 0.95 → 0.2 at 29 → 0 at 30 mm) and nothing trips.
+- **`--failure-mode intervene`** is a SERL intervention on ANY policy failure: the policy's bad
+  frame gets the fail penalty, then the machine finishes the episode (INTERVENTION frames,
+  `is_intervention=True`, 20 s from the intervention before TIMEOUT):
+  - JAM / RIM: roll back to aligned about the tip while the tip moves up, from the measured pose (mode 8) → expert (6);
+  - BIND / BLOCKED / OFF_AXIS: pull out (2) → re-seat (7) → back to the saved last good pose (3) → expert (6);
+  - TIMEOUT (policy's 20 s): no penalty (alive −0.02/tick priced the wait), [pull out (2) →] expert (6).
+  Reward (rescaled 2026-10-06): alive −0.06/tick; success +10…+15; failure in the hole +4·depth/29 − 0.05·F;
+  on top −2·min(off-axis/25 mm, 1) − 0.05·F; OFF_AXIS −20 (SERL_INTERFACE.md has the table).
+  SAFETY still ends the episode; RESET AUTO then retries the same pair once, then a new pair.
+  Safety halts run only while the policy or the expert drives (not during machine moves / resets).
 - **Reset (~18 s, not recorded):**
   1. retract (30 mm/s in the bore, fast after);
   2. hole to a random pose;
