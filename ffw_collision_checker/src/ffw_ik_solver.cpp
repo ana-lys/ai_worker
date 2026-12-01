@@ -482,8 +482,16 @@ StepResult IKSolver::solveStep(
     g_fold_.setZero();
     Eigen::VectorXd fold_leak_w = Eigen::VectorXd::Zero(nv_);  // per-DOF alpha
     last_fold_leak_ = 0.0;
+    // Barrier curvature terms (d2B/dd2 = coef / scale, grad_d), added to H
+    // below with the same projection + leak as the gradient. Gradient-only,
+    // the e^(d/2cm) barrier is a stiff spring the QP does not see: each step
+    // overshoots the balance point and the arm flips every tick (2026-12-01
+    // live oscillation, unreachable target with fold_d 0.28, leak 0.98).
+    std::vector<std::pair<double, Eigen::VectorXd>> fold_curv;
     auto foldAdd = [&](double dist, const Eigen::VectorXd &grad_d) {
         Eigen::VectorXd gi = foldCoef(dist) * grad_d;
+        if (col.arm_fold_barrier_dist > 0.0)
+            fold_curv.emplace_back(foldCoef(dist) / std::max(1e-6, col.arm_fold_barrier_scale), grad_d);
         double alpha = 0.0;
         if (col.arm_fold_leak_dist > 0.0)
             alpha = 1.0 / (1.0 + std::exp(-(dist - col.arm_fold_leak_dist) /
@@ -575,6 +583,18 @@ StepResult IKSolver::solveStep(
         g_sec_ += gn + fold_leak_w.cwiseProduct(g_fold_ - gn);
     } else {
         g_sec_ += g_fold_;
+    }
+    // Gauss-Newton curvature of the fold barrier along the direction its
+    // gradient actually acts in (projected + leaked, free DOFs only).
+    for (const auto &fc : fold_curv) {
+        Eigen::VectorXd v = fc.second;
+        if (have_N_) {
+            Eigen::VectorXd vn = N_ * v;
+            v = vn + fold_leak_w.cwiseProduct(v - vn);
+        }
+        for (int i = 0; i < nv_; ++i)
+            if (!free_dof[i]) v(i) = 0.0;
+        H_.noalias() += fc.first * v * v.transpose();
     }
     for (int i = 0; i < nv_; ++i)
         if (!free_dof[i]) g_sec_(i) = 0.0;

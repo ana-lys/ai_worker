@@ -27,6 +27,7 @@
 //   --project                     (project secondary terms into the EE null space)
 //   --collision_scale=<s>         (0.5)
 //   --frozen=head,lift_joint      (lift locked, as on the robot)
+//   --leash=0                     chase the recorded right target (no leash)
 // Output: --out=<csv> per tick: t, right EE pos error (m), right EE rot
 // error (rad), elbow (arm_r_link4) z, effort cost, min clearance, 14 arm q.
 //
@@ -146,7 +147,10 @@ int main(int argc, char **argv) {
     std::string f;
     while (std::getline(ss, f, ',')) if (!f.empty()) cfg.frozen_joints.push_back(f);
   }
-  const double leash_d = 0.01, leash_a = 0.1;  // teleop clip_leash defaults
+  // teleop clip_leash defaults; --leash=0 chases the recorded target as-is
+  // (the live teleop does that whenever its leash is not clipping).
+  const bool use_leash = std::stod(arg(argc, argv, "leash", "1")) != 0.0;
+  const double leash_d = 0.01, leash_a = 0.1;
 
   const int id_l = mj_name2id(m, mjOBJ_SITE, "left_gripper_site");
   const int id_r = mj_name2id(m, mjOBJ_SITE, "right_gripper_site");
@@ -172,7 +176,7 @@ int main(int argc, char **argv) {
   for (const auto &v : ticks) {
     Eigen::Isometry3d tl = pose(v, 1);
     Eigen::Isometry3d raw_r = pose(v, 8);
-    Eigen::Isometry3d tr = leash(raw_r, sitePose(d, id_r), leash_d, leash_a);
+    Eigen::Isometry3d tr = use_leash ? leash(raw_r, sitePose(d, id_r), leash_d, leash_a) : pose(v, 15);
     // As the teleop loop does: a moved target restarts the early-stop window,
     // otherwise a stall latched under an old target never releases.
     if (!tl.isApprox(prev_l, 1e-6) || !tr.isApprox(prev_r, 1e-6)) eh.clear();
