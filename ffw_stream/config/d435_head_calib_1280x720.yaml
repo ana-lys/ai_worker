@@ -1,0 +1,24 @@
+%YAML:1.0
+# D435 head RGB intrinsics, 1280x720 -- replaces the librealsense factory
+# calibration in realsense_udp_streamer (--d435-calib).
+#
+# Joint fit 2026-12-02 (OpenCV calibrateCamera, CALIB_RATIONAL_MODEL) of
+#   * 43 still ChArUco views (6x6 board, 28 mm squares, DICT_6X6 ids 72..89)
+#   * 62 views of the 2026-10-18 mrgingham 14x14 / 10 mm checkerboard set
+# Median reprojection error <= 0.23 px at every image radius on both sets,
+# 0.30 px in the image corners (the factory / October models are 3-4 px there).
+# Tools - ~/mrcalib/head_charuco_calib.py, head_compare_models.py.
+# distortion = OpenCV rational model k1 k2 p1 p2 k3 k4 k5 k6
+---
+image_width: 1280
+image_height: 720
+camera_matrix: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [ 909.3316865, 0, 643.2887199, 0, 909.1645838, 356.7483978, 0, 0, 1 ]
+distortion_coefficients: !!opencv-matrix
+   rows: 1
+   cols: 8
+   dt: d
+   data: [ -1.267097987, 15.1195328, 0.005854470733, 0.0008860941409, 112.1623214, -1.262126946, 14.21845121, 113.2617427 ]

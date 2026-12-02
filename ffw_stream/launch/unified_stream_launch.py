@@ -98,6 +98,13 @@ def generate_launch_description():
         default_value='15',
         description='D435 AprilTag board-detection passes per second (15 = every frame at 15 fps)'
     )
+    d435_calib_arg = DeclareLaunchArgument(
+        'd435_calib',
+        default_value=os.path.join(get_package_share_directory('ffw_stream'), 'config',
+                                   'd435_head_calib_1280x720.yaml'),
+        description='D435 head RGB intrinsics (OpenCV yaml) published on /d435/camera_info, '
+                    '/head_camera/camera_info and used by the board detector; empty = factory calibration'
+    )
     d435_bitrate_arg = DeclareLaunchArgument(
         'd435_bitrate_kbps',
         default_value='10000',
@@ -185,6 +192,9 @@ def generate_launch_description():
                    '--d435-codec', LaunchConfiguration('d435_codec').perform(context),
                    '--d435-apriltag-hz', LaunchConfiguration('d435_apriltag_hz').perform(context),
                    '--d435-bitrate', LaunchConfiguration('d435_bitrate_kbps').perform(context)]
+            d435_calib = LaunchConfiguration('d435_calib').perform(context)
+            if d435_calib:
+                cmd += ['--d435-calib', d435_calib]
             if dual_rgb_no_depth:
                 cmd += ['--dual-rgb-no-depth']
             if disable_left_d405:
@@ -325,6 +335,7 @@ def generate_launch_description():
         d405_codec_arg,
         depth_codec_arg,
         d435_apriltag_hz_arg,
+        d435_calib_arg,
         d435_bitrate_arg,
         use_h264_arg,
         oakd_video_port_arg,

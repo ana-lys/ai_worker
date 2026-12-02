@@ -28,6 +28,7 @@
 //   [--d435-rgb|--no-d435-rgb] [--dual-rgb-no-depth] [--disable-left-d405]
 //   [--color-exposure <microseconds>] [--d435-fps <n>]
 //   [--no-d435-imu] [--d435-imu-gyro-hz <n>] [--d435-imu-accel-hz <n>]
+//   [--d435-calib <opencv yaml>]  (head RGB K/D instead of the factory calibration)
 //
 // A D435i also publishes its IMU (gyro 200 Hz, accel 250 Hz by default; the
 // nearest rates the unit offers) on /d435/{imu,gyro/sample,accel/sample}, in
@@ -53,6 +54,7 @@
 #include <librealsense2/rs.hpp>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 #include <iomanip>
@@ -439,12 +441,52 @@ void stop_d435_imu(std::unique_ptr<D435Imu> &imu) {
   imu->running = false;
 }
 
+// Replace the factory K/D in `ci` with an OpenCV FileStorage calibration
+// (camera_matrix 3x3, distortion_coefficients 1xN: 5 = plumb_bob, 8 =
+// rational_polynomial). Keeps the factory values if the file is missing,
+// unreadable or for another resolution. Everything downstream (camera_info
+// topics, the board pose detector) reads K/D from `ci`.
+void apply_calib_file(const std::string &path, const std::string &serial,
+                      sensor_msgs::msg::CameraInfo &ci) {
+  try {
+    cv::FileStorage fs(path, cv::FileStorage::READ);
+    if (!fs.isOpened()) throw std::runtime_error("cannot open");
+    cv::Mat K, D;
+    fs["camera_matrix"] >> K;
+    fs["distortion_coefficients"] >> D;
+    int w = 0, h = 0;
+    fs["image_width"] >> w;
+    fs["image_height"] >> h;
+    if (K.rows != 3 || K.cols != 3) throw std::runtime_error("camera_matrix is not 3x3");
+    const int n = static_cast<int>(D.total());
+    if (n != 5 && n != 8) throw std::runtime_error("need 5 or 8 distortion coefficients");
+    if (w != static_cast<int>(ci.width) || h != static_cast<int>(ci.height))
+      throw std::runtime_error("calibrated for " + std::to_string(w) + "x" + std::to_string(h) +
+                               ", stream is " + std::to_string(ci.width) + "x" + std::to_string(ci.height));
+    K.convertTo(K, CV_64F);
+    D = D.reshape(1, 1);
+    D.convertTo(D, CV_64F);
+    for (int i = 0; i < 9; ++i) ci.k[i] = K.at<double>(i / 3, i % 3);
+    ci.d.assign(D.ptr<double>(), D.ptr<double>() + n);
+    ci.distortion_model = n == 8 ? "rational_polynomial" : "plumb_bob";
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) ci.p[r * 4 + c] = ci.k[r * 3 + c];
+    log("CAM RGB " + serial + " : intrinsics from " + path + " (" + ci.distortion_model +
+        ") fx=" + std::to_string(ci.k[0]) + " fy=" + std::to_string(ci.k[4]) +
+        " cx=" + std::to_string(ci.k[2]) + " cy=" + std::to_string(ci.k[5]));
+  } catch (const std::exception &e) {
+    log("CAM RGB " + serial + " : --d435-calib " + path + " ignored (" + e.what() +
+        ") -- using the factory calibration");
+  }
+}
+
 void stream_camera_rgb(const std::string &serial, const std::string &dest_ip, int port,
                        int width, int height, int fps, bool mjpeg,
                        rclcpp::Node::SharedPtr node,
                        rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr cam_info_pub,
                        bool apriltag, int bitrate_kbps, double apriltag_hz,
-                       bool imu_enabled, int imu_gyro_hz, int imu_accel_hz) {
+                       bool imu_enabled, int imu_gyro_hz, int imu_accel_hz,
+                       std::string calib_file) {
   // Camera-neutral copy of the intrinsics, next to the /head_camera/* board
   // topics (the OAK-D streamer publishes the same name for its own camera).
   auto head_info_pub = node->create_publisher<sensor_msgs::msg::CameraInfo>(
@@ -504,6 +546,7 @@ void stream_camera_rgb(const std::string &serial, const std::string &dest_ip, in
       for (int c = 0; c < 3; ++c) ci->p[r * 4 + c] = ci->k[r * 3 + c];
       ci->p[r * 4 + 3] = 0.0;              // no rectified offset
     }
+    if (!calib_file.empty()) apply_calib_file(calib_file, serial, *ci);
     cam_info_pub->publish(*ci);
     head_info_pub->publish(*ci);
     log("CAM RGB " + serial + " : published /d435/camera_info (+ /head_camera/camera_info) " +
@@ -1073,7 +1116,7 @@ int main(int argc, char **argv) {
                  "[--color-exposure <us>] "
                  "[--color-wb <K>] [--d435-fps <n>] [--d435-codec mjpeg|h264] [--d435-bitrate <kbps>] "
                  "[--d435-apriltag-hz <hz>] [--no-d435-apriltag] "
-                 "[--no-d435-imu] [--d435-imu-gyro-hz <n>] [--d435-imu-accel-hz <n>] "
+                 "[--no-d435-imu] [--d435-imu-gyro-hz <n>] [--d435-imu-accel-hz <n>] [--d435-calib <yaml>] "
                  "[--h264|--mjpeg] (D405s; default MJPEG)"
               << std::endl;
     return 1;
@@ -1090,6 +1133,7 @@ int main(int argc, char **argv) {
   bool dual_rgb_no_depth = false;  // profile: both D405s stream RGB, depth off
   bool disable_left_d405 = false;  // skip the left D405 (cam_idx 0) entirely
   int d435_fps = 0;            // 0 = follow the shared fps
+  std::string d435_calib;      // OpenCV yaml (camera_matrix, distortion_coefficients); empty = factory
   int d435_bitrate_kbps = 10000;  // h264 only: 720p@15 ~83 KB/frame, as the OAK-D's 20 Mbps @ 30
   // D435 head stream codec, independent of the D405s' --h264/--mjpeg: MJPEG
   // (jpegenc q90, same as the OAK-D MJPEG feed) by default -- every frame is
@@ -1151,6 +1195,10 @@ int main(int argc, char **argv) {
     } else if (arg == "--d435-bitrate") {
       if (i + 1 < argc) {
         d435_bitrate_kbps = std::atoi(argv[++i]);
+      }
+    } else if (arg == "--d435-calib") {
+      if (i + 1 < argc) {
+        d435_calib = argv[++i];
       }
     } else if (arg == "--d435-fps") {
       if (i + 1 < argc) {
@@ -1280,7 +1328,7 @@ int main(int argc, char **argv) {
         threads.emplace_back(stream_camera_rgb, serials[i], dest_ip, rgb_port,
                              1280, 720, d435_fps, d435_mjpeg, node, cam_info_pub, d435_apriltag,
                              d435_bitrate_kbps, d435_apriltag_hz,
-                             d435_imu, d435_imu_gyro_hz, d435_imu_accel_hz);
+                             d435_imu, d435_imu_gyro_hz, d435_imu_accel_hz, d435_calib);
       } else {
         log("CAM RGB " + serials[i] + " (D435): --no-d435-rgb -- not opened");
       }
