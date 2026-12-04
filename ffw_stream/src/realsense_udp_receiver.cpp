@@ -691,9 +691,61 @@ private:
     }
   }
 
+  // D435 head feed: header.stamp = sender capture time (RTP timestamp, same
+  // scheme as the D405 streamLoop), published bgr8 on head_camera/image_raw
+  // (frame_id d435_camera, as /d435/camera_info) and shown on the dashboard.
+  void headRtpLoop(const std::string &feed_name, const std::string &pipeline) {
+    auto pub = this->create_publisher<sensor_msgs::msg::Image>("head_camera/image_raw", 10);
+    CaptureStats stats;
+    while (running_ && rclcpp::ok()) {
+      ffw_stream::RtpCaptureStream cap;
+      std::string err;
+      if (!cap.open(pipeline, &err)) {
+        RCLCPP_WARN(this->get_logger(), "[%s] Failed to open UDP stream (%s), retrying in 2s...",
+                    feed_name.c_str(), err.c_str());
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        continue;
+      }
+      RCLCPP_INFO(this->get_logger(), "[%s] Successfully connected (capture-time stamps)", feed_name.c_str());
+
+      cv::Mat frame;
+      std_msgs::msg::Header header;
+      header.frame_id = "d435_camera";
+      while (running_ && rclcpp::ok()) {
+        uint64_t capture_ns = 0;
+        if (!cap.pull(frame, capture_ns, 100) || frame.empty()) {
+          if (cap.failed(&err)) {
+            RCLCPP_WARN(this->get_logger(), "[%s] pipeline stopped (%s), reopening", feed_name.c_str(), err.c_str());
+            break;
+          }
+          continue;
+        }
+        header.stamp = stampFrame(feed_name, stats, capture_ns);
+        if (pub->get_subscription_count() > 0) {
+          pub->publish(*cv_bridge::CvImage(header, "bgr8", frame).toImageMsg());
+        }
+        {
+          std::lock_guard<std::mutex> lock(img_mutex_);
+          latest_images_[feed_name] = frame.clone();
+          last_frame_time_[feed_name] = std::chrono::steady_clock::now();
+        }
+        frames_received_[feed_name]++;
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - fps_timers_[feed_name]).count() >= 60.0) {
+          logCaptureStats(feed_name, stats, cap.rejected());
+          frames_received_[feed_name] = 0;
+          fps_timers_[feed_name] = now;
+        }
+      }
+    }
+  }
+
   void zedStreamLoop(int port) {
     std::string feed_name;
     std::string pipeline;
+    // D435 (realsense_udp_streamer) sends capture time as the RTP timestamp;
+    // those feeds are read through RtpCaptureStream and published stamped.
+    bool rtp_stamped = false;
 
     if (rgb_source_ == "oakd_lite" || rgb_source_ == "oakd_lite_720p" || rgb_source_ == "oakd_lite_720p_hw" ||
         rgb_source_ == "oakd_lite_720p_mjpeg") {
@@ -726,22 +778,35 @@ private:
     } else if (rgb_source_ != "zedm" && d435_codec_ == "mjpeg") {
       // D435 from realsense_udp_streamer --d435-codec mjpeg (default)
       feed_name = "D435";
+      rtp_stamped = true;
       pipeline = "udpsrc port=" + std::to_string(port) +
         " buffer-size=2147483647 "
         "caps=\"application/x-rtp, media=video, encoding-name=JPEG, payload=26\" ! "
-        "rtpjpegdepay ! jpegdec ! videoconvert ! "
+        "rtpjpegdepay name=dep ! jpegdec ! videoconvert ! video/x-raw,format=BGR ! "
         "queue max-size-buffers=1 leaky=downstream ! "
-        "appsink drop=true sync=false async=false max-buffers=1";
+        "appsink name=sink drop=true sync=false async=false max-buffers=1";
+    } else if (rgb_source_ != "zedm") {
+      // D435 from realsense_udp_streamer --d435-codec h264
+      feed_name = "D435";
+      rtp_stamped = true;
+      pipeline = "udpsrc port=" + std::to_string(port) +
+        " buffer-size=2147483647 caps=\"application/x-rtp,media=video,clock-rate=90000,encoding-name=H264\" ! "
+        "rtpjitterbuffer latency=50 ! rtph264depay name=dep ! decodebin ! videoconvert ! "
+        "video/x-raw,format=BGR ! appsink name=sink drop=true sync=false max-buffers=1";
     } else {
       // ZED / D435 stream H264-over-RTP
-      feed_name = (rgb_source_ == "zedm") ? "ZED" :
-                  (rgb_source_ == "d435") ? "D435" : "D435/ZED";
+      feed_name = "ZED";
       pipeline = "udpsrc port=" + std::to_string(port) +
         " buffer-size=2147483647 caps=\"application/x-rtp,media=video,clock-rate=90000,encoding-name=H264\" ! "
         "rtpjitterbuffer latency=50 ! rtph264depay ! decodebin ! videoconvert ! "
         "appsink drop=true sync=false";
     }
     RCLCPP_INFO(this->get_logger(), "[%s] Starting receiver on %s", feed_name.c_str(), pipeline.c_str());
+
+    if (rtp_stamped) {
+      headRtpLoop(feed_name, pipeline);
+      return;
+    }
 
     while (running_ && rclcpp::ok()) {
       cv::VideoCapture cap(pipeline, cv::CAP_GSTREAMER);

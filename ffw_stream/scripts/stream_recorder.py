@@ -18,9 +18,12 @@ Layout:
   (+ <out>/head_rgb/ with --head, D435 MJPEG on base+100)
   each folder: frame files + index.json (and index.jsonl, written live so a
   crash loses nothing). One record per frame:
-    {"id": 0, "file": "000000.jpg", "recv_ns": ..., "bytes": ...}
-  depth also: sender_frame_id, stamp_ns (robot capture, CLOCK_REALTIME),
-  width, height, depth_scale, codec.
+    {"id": 0, "file": "000000.jpg", "recv_ns": ..., "bytes": ..., "stamp_ns": ...}
+  stamp_ns = robot capture time (CLOCK_REALTIME epoch ns; the robot follows
+  this PC via chrony, so it is directly comparable with recv_ns and with
+  audio_recorder.py). RGB: from the RTP timestamp (90 kHz, 11.1 us
+  resolution), null if the sender sent no plausible capture time.
+  depth also: sender_frame_id, width, height, depth_scale, codec.
 
 Usage:
   stream_recorder.py [--out DIR] [--head] [--no-show]
@@ -28,6 +31,7 @@ Usage:
 Quit: q / Esc in the window, or Ctrl+C in the terminal.
 """
 import argparse
+import collections
 import ctypes
 import ctypes.util
 import datetime
@@ -155,13 +159,55 @@ def depth_thread(port, sdir, latest, key, stop):
     sock.close()
 
 
+MAX_SKEW_NS = 2_000_000_000  # same plausibility window as rtp_capture_stream.hpp
+
+
+def unwrap_rtp90k_ns(rtp_ts, now_ns):
+    """32-bit 90 kHz RTP timestamp -> epoch ns, the wrap closest to now_ns
+    (Python twin of ffw_stream::unwrap_rtp90k_ns)."""
+    now90 = now_ns * 90000 // 1_000_000_000
+    d = (rtp_ts - now90) & 0xFFFFFFFF
+    if d >= 0x80000000:
+        d -= 0x100000000
+    return (now90 + d) * 1_000_000_000 // 90000
+
+
 def jpeg_thread(port, sdir, latest, key, stop):
     from gi.repository import Gst  # Gst.init() already done once in record()
     pipe = Gst.parse_launch(
         f'udpsrc port={port} reuse=false buffer-size=33554432 '
         'caps="application/x-rtp, media=video, encoding-name=JPEG, payload=26, clock-rate=90000" ! '
-        'rtpjpegdepay ! appsink name=sink sync=false emit-signals=false max-buffers=256 drop=false')
+        'rtpjpegdepay name=dep ! appsink name=sink sync=false emit-signals=false max-buffers=256 drop=false')
     sink = pipe.get_by_name('sink')
+    # Capture time per frame: the sink-pad probe remembers each packet's RTP
+    # timestamp (sender capture time); the src-pad probe fires synchronously
+    # when the frame that packet completed is pushed. depay -> appsink is a
+    # direct link with drop=false, so samples come out in the same order as
+    # the queued capture times (1:1 FIFO).
+    dep = pipe.get_by_name('dep')
+    last_rtp, captures = [None], collections.deque()
+
+    def on_rtp(_pad, info):
+        buf = info.get_buffer()
+        ok, m = buf.map(Gst.MapFlags.READ)
+        if ok:
+            if m.size >= 8:
+                last_rtp[0] = int.from_bytes(bytes(m.data[4:8]), 'big')
+            buf.unmap(m)
+        return Gst.PadProbeReturn.OK
+
+    def on_frame(_pad, _info):
+        now = time.time_ns()
+        cap = None
+        if last_rtp[0] is not None:
+            cap = unwrap_rtp90k_ns(last_rtp[0], now)
+            if abs(cap - now) > MAX_SKEW_NS:
+                cap = None
+        captures.append(cap)
+        return Gst.PadProbeReturn.OK
+
+    dep.get_static_pad('sink').add_probe(Gst.PadProbeType.BUFFER, on_rtp)
+    dep.get_static_pad('src').add_probe(Gst.PadProbeType.BUFFER, on_frame)
     pipe.set_state(Gst.State.PLAYING)
     while not stop.is_set():
         sample = sink.emit('try-pull-sample', 200 * Gst.MSECOND)
@@ -173,7 +219,7 @@ def jpeg_thread(port, sdir, latest, key, stop):
             continue
         data = bytes(info.data)
         buf.unmap(info)
-        n = sdir.save(data, 'jpg')
+        n = sdir.save(data, 'jpg', stamp_ns=captures.popleft() if captures else None)
         latest[key] = ('jpeg', data, n)
     pipe.set_state(Gst.State.NULL)
 
