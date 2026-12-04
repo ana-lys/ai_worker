@@ -20,7 +20,8 @@ derives the variant the IK solver (ffw_ik_solver_teleop) actually loads,
 so that fixes to ffw_bg2.xml (e.g. corrected link inertias) can never
 silently drift out of sync with the live model the way they did before.
 
-Applied on top of ffw_bg2.xml (which now itself uses margin=0.30, so no
+Applied on top of ffw_bg2.xml (which now itself uses margin=0.15, i.e. a 0.30 m
+pair band on MuJoCo >= 4 where pair margins add, so no
 margin override is needed here -- both files share one margin value):
   - <flag nativeccd="disable"/> added to <option>
   - 4 extra reference sites (left/right _UA_/_UB_site) that
@@ -73,8 +74,8 @@ def main():
     # ffw_bg2.xml and this generated file are meant to share one margin
     # value now -- fail loudly if ffw_bg2.xml's own margin ever changes,
     # instead of silently generating a mismatched child.
-    if 'margin="0.30"' not in text:
-        sys.exit('ffw_bg2.xml no longer has margin="0.30" -- update this '
+    if 'margin="0.15"' not in text:
+        sys.exit('ffw_bg2.xml no longer has margin="0.15" -- update this '
                   'script (and check whether the margins should still match)')
 
     # 1. Disable native CCD (matches the live file's <option> block).

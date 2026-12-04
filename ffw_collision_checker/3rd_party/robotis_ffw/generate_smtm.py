@@ -293,7 +293,8 @@ print(f"collision geoms moved to group 3: {n}")
 # margin 0: MuJoCo adds both geoms' values, so a pair is DETECTED below 2*gap, but a contact only pushes when the
 # geoms really touch -> same physics as margin 0. (margin 0.1 + gap 0 pushed every pair closer than
 # 0.2 m apart, e.g. arm_base_link-link4 at 113 mm in the home pose.)
-t = once(t, '<geom margin="0.30" gap="0.0" />', '<geom margin="0.0" gap="0.0" />')
+t = re.sub(r'\n *<!-- 0\.15 per geom:.*?-->', '', t, count=1, flags=re.DOTALL)  # bg2's IK-margin note
+t = once(t, '<geom margin="0.15" gap="0.0" />', '<geom margin="0.0" gap="0.0" />')
 
 # Collision masks: the ffw_bg2.xml groups unchanged, except link3. link3 never touches its own link5 /
 # link6 / link7 / gripper (closest 153 / 158 / 53 / 164 mm, joint6 limited) and those pairs only made

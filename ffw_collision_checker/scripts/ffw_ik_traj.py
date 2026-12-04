@@ -3,7 +3,7 @@
 
 Targets are the EE sites (left_gripper_site / right_gripper_site) in base_link,
 [x, y, z, qw, qx, qy, qz] or a 4x4 matrix; None holds that EE. The model is the
-IK scene (0.30 detection margin, no peg/hole geoms) with the teleop tuning:
+IK scene (0.30 m pair detection band, no peg/hole geoms) with the teleop tuning:
 d_safe 0.10 m, left<->right gripper bodies 0.01 m.
 
     from ffw_ik_traj import IKTraj

@@ -16,7 +16,10 @@
   -->
   <default>
 
-    <geom margin="0.30" gap="0.0" />
+    <!-- 0.15 per geom: MuJoCo >= 4 sums both geoms' margins, so a pair is
+         reported from 0.30 m apart (same reach as 0.30 on MuJoCo 3.4.0,
+         which used the max). The IK solver needs that 0.30 m band. -->
+    <geom margin="0.15" gap="0.0" />
 
     <!-- Robot default -->
     <default class="robot">
