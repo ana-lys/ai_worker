@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
 project(ffw_collision_checker)
 
+# Optimised by default (colcon passes no build type): the IK solver (Eigen / proxsuite) is ~10x slower at -O0,
+# which the auto-unstick planner (thousands of solves per plan) cannot afford. Override with -DCMAKE_BUILD_TYPE=.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -168,6 +174,17 @@ target_include_directories(ffw_ik_replay PUBLIC
 ament_target_dependencies(ffw_ik_replay ament_index_cpp)
 target_link_libraries(ffw_ik_replay ffw_ik_solver_lib mujoco)
 
+# Native auto-unstick planner (background threads in ffw_ik_solver_teleop) + its CLI
+find_package(Threads REQUIRED)
+add_library(ffw_unstick_planner STATIC src/unstick_planner.cpp)
+target_include_directories(ffw_unstick_planner PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+target_link_libraries(ffw_unstick_planner ffw_ik_solver_lib mujoco Threads::Threads)
+add_executable(unstick_planner_cli src/unstick_planner_cli.cpp)
+target_link_libraries(unstick_planner_cli ffw_unstick_planner ffw_ik_solver_lib mujoco)
+
 add_executable(ffw_ik_solver_teleop src/ffw_ik_solver_teleop.cpp)
 target_include_directories(ffw_ik_solver_teleop PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -184,6 +201,7 @@ ament_target_dependencies(ffw_ik_solver_teleop
     ffw_spacemouse_msgs
 )
 target_link_libraries(ffw_ik_solver_teleop
+    ffw_unstick_planner
     ffw_ik_solver_lib
     mujoco
     PkgConfig::GLFW
@@ -347,6 +365,12 @@ install(DIRECTORY launch
     DESTINATION share/${PROJECT_NAME}
 )
 
+# Auto-unstick planner (python, started by ffw_ik_solver_teleop when unstick_enabled)
+install(DIRECTORY scripts/unstick/
+    DESTINATION share/${PROJECT_NAME}/unstick
+    PATTERN "__pycache__" EXCLUDE
+)
+
 install(PROGRAMS
     explore/plot_pareto_voxels.py
     explore/plot_pareto.py
@@ -368,7 +392,7 @@ install(TARGETS ffw_ik_solver_lib
 )
 
 # Install built binaries
-install(TARGETS ffw_ik_solver_test ffw_ik_replay ffw_ik_solver_teleop ffw_ik_shadow_solver dependency_versions_example ffw_workspace_explorer excitation_trajectory_search
+install(TARGETS unstick_planner_cli ffw_ik_solver_test ffw_ik_replay ffw_ik_solver_teleop ffw_ik_shadow_solver dependency_versions_example ffw_workspace_explorer excitation_trajectory_search
     DESTINATION lib/${PROJECT_NAME}
 )
 

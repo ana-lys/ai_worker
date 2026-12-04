@@ -248,6 +248,7 @@ def launch_setup(context):
                 'use_teleop_core': core_str,
                 'teleop_frame': teleop_frame,
                 'left_ctrl_override_enabled': LaunchConfiguration('left_ctrl_override_enabled'),
+                'block_sideways': LaunchConfiguration('block_sideways'),
             }.items()
         )
     )
@@ -262,6 +263,7 @@ def launch_setup(context):
                 'use_teleop_core': core_str,
                 'teleop_frame': teleop_frame,
                 'left_ctrl_override_enabled': LaunchConfiguration('left_ctrl_override_enabled'),
+                'block_sideways': LaunchConfiguration('block_sideways'),
             }.items()
         )
     )
@@ -317,6 +319,7 @@ def launch_setup(context):
     goal_source = LaunchConfiguration('goal_source').perform(context)
     no_finger = LaunchConfiguration('no_finger').perform(context).lower() in ('true', '1', 'yes')
     collision_scale = float(LaunchConfiguration('collision_scale').perform(context))
+    lock_lift = LaunchConfiguration('lock_lift').perform(context).lower() in ('true', '1', 'yes')
     right_wall = LaunchConfiguration('right_wall').perform(context).lower() in ('true', '1', 'yes')
     if right_wall and no_finger:
         raise RuntimeError('right_wall:=true has no no_finger variant; drop no_finger.')
@@ -353,6 +356,14 @@ def launch_setup(context):
                 'collision_scale': collision_scale,
                 # teleop_core applies the BASE-mode lift itself (D7)
                 'joy_lift': not use_teleop_core,
+                # Lift locked for arm teleop by default (otherwise the IK uses it as the cheap way down and drives
+                # it to its limit); ik_solver_cli.py can still toggle it free. lock_lift:=false starts it free.
+                'hard_locked_joints': ['lift_joint'] if lock_lift else [''],
+                # auto-unstick + micro-response tuning (all off by default = today's behaviour)
+                'unstick_enabled': LaunchConfiguration('unstick').perform(context).lower() in ('true', '1', 'yes'),
+                'ik_tolerance': float(LaunchConfiguration('ik_tolerance').perform(context)),
+                'fine_step': float(LaunchConfiguration('fine_step').perform(context)),
+                'accel_limit': float(LaunchConfiguration('accel_limit').perform(context)),
             }]
         )
     )
@@ -454,6 +465,21 @@ def generate_launch_description():
             description='EE goal frame: base_link, or marker_frame (goals anchored on the '
                         'AprilTag board; implies use_teleop_core, marker health gate + base '
                         'clamp; see marker_frame_teleop.launch.py).'),
+        DeclareLaunchArgument('unstick', default_value='false',
+            description='Auto-unstick on both arms (stall >= 1 s at full push -> background detour/tilt search, '
+                        'plays at 2 s while you hold the push; let go = cancel).'),
+        DeclareLaunchArgument('ik_tolerance', default_value='-1',
+            description='IK convergence tolerance in m (-1 = static 2.5e-3). Sim-tested: 0.0001.'),
+        DeclareLaunchArgument('fine_step', default_value='0',
+            description='Continuous fine step near the target (0 = off). Sim-tested: 0.8 (fine_radius 5 mm).'),
+        DeclareLaunchArgument('accel_limit', default_value='0',
+            description='Uniform joint acceleration cap, rad/s^2 (0 = off). Sim-tested: 15.'),
+        DeclareLaunchArgument('block_sideways', default_value='false',
+            description='Mapper wind-up guard clamps only along the push: a blocked arm stops instead of sliding.'),
+        DeclareLaunchArgument(
+            'lock_lift', default_value='true',
+            description='Start ffw_ik_solver_teleop with lift_joint locked (hard_locked_joints); '
+                        'toggle it free with ik_solver_cli.py.'),
         DeclareLaunchArgument(
             'collision_scale', default_value='0.5',
             description='IK solver collision safety-distance scale, clamped to [0.2, 1.0]: every '

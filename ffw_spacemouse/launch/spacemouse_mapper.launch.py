@@ -25,6 +25,9 @@ def generate_launch_description():
     use_teleop_core_arg = DeclareLaunchArgument(
         'use_teleop_core', default_value='false',
         description='Send the EE goal (native frame) to teleop_core instead of the solver.')
+    block_sideways_arg = DeclareLaunchArgument(
+        'block_sideways', default_value='false',
+        description='Wind-up guard clamps the goal lead only along the push (blocked arm stops, no sideways slide).')
     teleop_frame_arg = DeclareLaunchArgument(
         'teleop_frame', default_value='base_link',
         description='EE goal frame: base_link (joy_hand) or marker_frame (joy_hand_marker).')
@@ -41,6 +44,7 @@ def generate_launch_description():
         left_ctrl_override_enabled_arg,
         use_teleop_core_arg,
         teleop_frame_arg,
+        block_sideways_arg,
         Node(
             package='joy',
             executable='joy_node',
@@ -81,6 +85,7 @@ def generate_launch_description():
                 'invert_pitch': False,
                 'invert_yaw': False,
                 'ee_orientation_slack_deg': 1.0,
+                'block_sideways': launch_ros.parameter_descriptions.ParameterValue(LaunchConfiguration('block_sideways'), value_type=bool),
                 'use_teleop_core': launch_ros.parameter_descriptions.ParameterValue(LaunchConfiguration('use_teleop_core'), value_type=bool),
                 'left_ctrl_override_enabled': launch_ros.parameter_descriptions.ParameterValue(LaunchConfiguration('left_ctrl_override_enabled'), value_type=bool),
                 **joint_limits,

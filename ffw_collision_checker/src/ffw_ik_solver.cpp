@@ -810,7 +810,7 @@ StepResult IKSolver::solveStep(
     // -- CBF DEBUG LOGGING --
     for (int i = 0; i < n_within; ++i) {
         double required_bound = lb_ext_(nv_ + i);
-        if (required_bound > 0.05) {
+        if (cfg.debug_prints && required_bound > 0.05) {
             double max_jdist = 0;
             int max_jdist_idx = -1;
             for (int j = 0; j < nv_; ++j) {
@@ -836,7 +836,7 @@ StepResult IKSolver::solveStep(
     qp_->solve();
 
     // -- DEBUG LOGGING --
-    if (qp_->results.info.status != proxsuite::proxqp::QPSolverOutput::PROXQP_SOLVED) {
+    if (cfg.debug_prints && qp_->results.info.status != proxsuite::proxqp::QPSolverOutput::PROXQP_SOLVED) {
         std::printf("[IK DEBUG] QP Solver failed! Status: %d\n", (int)qp_->results.info.status);
         for(int i = 0; i < nv_; ++i) {
             if (lb_ext_(i) > ub_ext_(i) + 1e-6) {
@@ -854,7 +854,7 @@ StepResult IKSolver::solveStep(
             }
         }
         // If joint moves more than 0.1 rad in a single step (approx 5.7 degrees)
-        if (max_v * cfg.step_size > 0.1) {
+        if (cfg.debug_prints && max_v * cfg.step_size > 0.1) {
             int jnt_id = m_->dof_jntid[max_j];
             const char* jname = mj_id2name(m_, mjOBJ_JOINT, jnt_id);
             double q_curr = d->qpos[m_->jnt_qposadr[jnt_id]];

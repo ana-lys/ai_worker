@@ -33,6 +33,7 @@ struct SolverConfig {
   int max_steps = 100;
   int topk_contacts = 5;
   bool qp_verbose = false;
+  bool debug_prints = true;  // [IK DEBUG] QP failure / huge-jump / CBF prints (off in background planners)
   bool track_orientation =
       true; // If true, tracks 6D pose. If false, tracks only 3D position.
 

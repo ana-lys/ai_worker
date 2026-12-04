@@ -17,6 +17,7 @@
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/empty.hpp"
+#include "std_msgs/msg/float64_multi_array.hpp"
 #include "ffw_spacemouse_msgs/msg/left_control_override.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "tf2/exceptions.h"
@@ -52,6 +53,12 @@ public:
     // touches it. 0 disables.
     this->declare_parameter("max_goal_lead_m", 0.05);
     this->declare_parameter("max_goal_lead_rad", 0.35);
+    // block_sideways: the wind-up guard clamps the lead only ALONG the push; the sideways lead keeps its own
+    // max_goal_lead_m cap. A blocked arm then stops instead of the goal dragging it sideways along the obstacle.
+    this->declare_parameter("block_sideways", false);
+    // After an auto-unstick sequence (/ik_solver/unstick_event "handback <arm>"), the SpaceMouse gain is eased
+    // back in (min-jerk 0 -> 1) over this many seconds instead of jumping to full speed.
+    this->declare_parameter("unstick_ramp_s", 2.0);
 
     // Axes mapping for SpaceMouse
     this->declare_parameter("reference_frame", "global"); // "global" or "local"
@@ -112,6 +119,17 @@ public:
     // for supervisors / demo loggers (relayed to the ZMQ side as EEDelta).
     std::string delta_topic_name = "/spacemouse/" + target_arm_ + "/ee_target_delta";
     delta_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>(delta_topic_name, 10);
+
+    // Push stream for the solver's auto-unstick stall detector: the shaped translation input (|v| <= 1, base
+    // frame, precision / quest scaling NOT applied) + precision flag. data = [x, y, z, precision 0|1].
+    push_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/spacemouse/" + target_arm_ + "/push", 10);
+    unstick_event_sub_ = this->create_subscription<std_msgs::msg::String>(
+      "/ik_solver/unstick_event", 10, [this](const std_msgs::msg::String::SharedPtr msg) {
+          if (msg->data == "handback " + target_arm_) {
+            gain_t0_ = this->now();
+            gain_ramping_ = true;
+          }
+      });
 
     joy_sub_ = this->create_subscription<sensor_msgs::msg::Joy>(
       "joy", 10, std::bind(&EeTeleopBase::joy_callback, this, std::placeholders::_1));
@@ -756,6 +774,19 @@ private:
       trans_norm = 1.0;
     }
     Eigen::Vector3d trans_scaled = trans_raw * (trans_norm * trans_norm); // Cubic magnitude
+    const std::string ref_frame0 = this->get_parameter("reference_frame").as_string();
+    {
+      const Eigen::Vector3d push_native = ref_frame0 == "local" ? Eigen::Vector3d(ee_goal_.linear() * trans_scaled)
+                                                                : trans_scaled;
+      const Eigen::Vector3d push_base = T_base_native.linear() * push_native;
+      push_dir_ = push_base.norm() > 0.3 ? Eigen::Vector3d(push_base.normalized()) : Eigen::Vector3d::Zero();
+      std_msgs::msg::Float64MultiArray pm;
+      pm.data = {push_base.x(), push_base.y(), push_base.z(),
+                 (precision_mode_ || quest_precision_scale() < 0.99) ? 1.0 : 0.0};
+      push_pub_->publish(pm);
+    }
+    const double gain = unstick_gain();
+    trans_scaled *= gain;
     if (precision_mode_) {
       trans_scaled *= 0.1;
     }
@@ -778,6 +809,7 @@ private:
       rot_norm = 1.0;
     }
     Eigen::Vector3d rot_scaled = rot_raw * (rot_norm * rot_norm); // Cubic magnitude
+    rot_scaled *= gain;
     if (precision_mode_) {
       rot_scaled *= 0.1;
     }
@@ -849,7 +881,18 @@ private:
     const double max_a = this->get_parameter("max_goal_lead_rad").as_double();
     Eigen::Isometry3d goal = T_base_native * ee_goal_;
     bool changed = false;
-    if (max_d > 0.0) {
+    if (max_d > 0.0 && this->get_parameter("block_sideways").as_bool() && push_dir_.squaredNorm() > 0.5) {
+      // along the push: clamp to max lead; sideways: own cap, so the goal does not follow a sliding arm
+      const Eigen::Vector3d lead = goal.translation() - achieved_pose_map_.translation();
+      const double along = std::min(lead.dot(push_dir_), max_d);
+      Eigen::Vector3d side = lead - lead.dot(push_dir_) * push_dir_;
+      if (side.norm() > max_d) side *= max_d / side.norm();
+      const Eigen::Vector3d nl = along * push_dir_ + side;
+      if ((nl - lead).norm() > 1e-12) {
+        goal.translation() = achieved_pose_map_.translation() + nl;
+        changed = true;
+      }
+    } else if (max_d > 0.0) {
       const Eigen::Vector3d lead = goal.translation() - achieved_pose_map_.translation();
       if (lead.norm() > max_d) {
         goal.translation() = achieved_pose_map_.translation() + lead * (max_d / lead.norm());
@@ -1007,6 +1050,19 @@ private:
   bool delta_seeded_ {false};
 
   bool precision_mode_ {false};
+  // auto-unstick: push stream, handback gain ramp, push direction (base frame) for block_sideways
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr push_pub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr unstick_event_sub_;
+  rclcpp::Time gain_t0_;
+  bool gain_ramping_ {false};
+  Eigen::Vector3d push_dir_ {Eigen::Vector3d::Zero()};
+  double unstick_gain() {
+    if (!gain_ramping_) return 1.0;
+    const double T = std::max(0.05, this->get_parameter("unstick_ramp_s").as_double());
+    const double u = std::clamp((this->now() - gain_t0_).seconds() / T, 0.0, 1.0);
+    if (u >= 1.0) gain_ramping_ = false;
+    return u * u * u * (10 - 15 * u + 6 * u * u);
+  }
   double left_ctrl_trigger_ {0.0};  // left-quest trigger, 0..1 (0 = no override)
   double left_ctrl_grip_ {0.0};     // left-quest grip/side button, 0..1
 

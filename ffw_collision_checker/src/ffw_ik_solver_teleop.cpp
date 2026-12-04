@@ -13,6 +13,8 @@
 
 #include "ffw_ik_solver.h"
 #include "teleop_solver_config.hpp"
+#include "auto_unstick.hpp"
+#include "unstick_planner.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +42,7 @@
 #include "std_msgs/msg/empty.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/float32.hpp"
+#include "std_msgs/msg/float64_multi_array.hpp"
 #include "ffw_spacemouse_msgs/msg/left_control_override.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "ffw_collision_checker/srv/toggle_joint_group.hpp"
@@ -99,7 +102,9 @@ public:
       return;
     }
     glfwMakeContextCurrent(window_);
-    glfwSwapInterval(1);
+    // No vsync: a vsync'd swap blocks until the monitor refresh (60 Hz), which paced the whole control loop at
+    // 60 Hz instead of 100 Hz (slower, laggier arm). The loop keeps its own 100 Hz clock below.
+    glfwSwapInterval(0);
 
     mjv_defaultCamera(&cam_);
     cam_.distance = 2.0;
@@ -166,7 +171,50 @@ public:
     glfwTerminate();
   }
 
+  struct UnstickGauge {
+    std::vector<Eigen::Vector3d> path;
+    std::string text;
+    double bar = 0;
+    bool playing = false;
+  } unstick_[2];
+  bool unstick_on_ = false;
+
+  void drawUnstickPaths() {
+    const float orange[4] = {1.0f, 0.55f, 0.1f, 0.9f};
+    for (const auto &G : unstick_)
+      for (size_t i = 0; i + 1 < G.path.size() && scn_.ngeom < scn_.maxgeom; ++i) {
+        mjtNum a[3] = {G.path[i].x(), G.path[i].y(), G.path[i].z()};
+        mjtNum b[3] = {G.path[i + 1].x(), G.path[i + 1].y(), G.path[i + 1].z()};
+        mjtNum sz[3] = {0, 0, 0}, mat[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        mjvGeom *g = &scn_.geoms[scn_.ngeom++];
+        mjv_initGeom(g, mjGEOM_CAPSULE, sz, a, mat, orange);
+        mjv_connector(g, mjGEOM_CAPSULE, 0.005, a, b);
+      }
+  }
+
+  // bottom view looks from behind the robot: the left arm is on the left of the screen
+  void drawUnstickGauges(const mjrRect &vp) {
+    if (!unstick_on_) return;
+    const int W = static_cast<int>(vp.width * 0.30), H = 16, y = has_wall_ ? 150 : 24;
+    for (int a = 0; a < 2; ++a) {
+      const UnstickGauge &G = unstick_[a];
+      const int x = a == 0 ? 24 : vp.width - W - 24;
+      const bool active = G.playing || G.bar > 0;
+      const float c = active ? 0.9f : 0.5f;
+      mjr_rectangle({x - 2, y - 2, W + 4, H + 4}, c, c, c, 1);
+      mjr_rectangle({x, y, W, H}, 0.1f, 0.1f, 0.12f, 1);
+      const int fill = static_cast<int>(W * std::clamp(G.bar, 0.0, 1.0));
+      if (G.playing) mjr_rectangle({x, y, fill, H}, 1, 0.55f, 0.1f, 1);
+      else mjr_rectangle({x, y, fill, H}, 1, 0.85f, 0.2f, 1);
+      if (!G.playing) mjr_rectangle({x + W / 2 - 1, y - 6, 3, H + 12}, 1, 1, 1, 1);  // 1.0 s = search
+      const mjrRect tr = {x, y + H + 6, W, 60};
+      mjr_overlay(active ? mjFONT_BIG : mjFONT_NORMAL, a == 0 ? mjGRID_BOTTOMLEFT : mjGRID_BOTTOMRIGHT, tr,
+                  G.text.c_str(), nullptr, &con_);
+    }
+  }
+
   void addCustomGeoms(mjData *d) {
+    drawUnstickPaths();
     // 1. (Disabled) Orange skeleton overlay
     // The skeleton is no longer drawn so we can see the solid robot model instead.
 
@@ -213,9 +261,13 @@ public:
         if (ci.dist > 0.155) continue; // Only draw if within collision margin
         if (scn_.ngeom + 2 > scn_.maxgeom) break;
         
-        mjtNum size[3] = {0.02, 0.02, 0.02}; // small sphere (2cm)
+        // Colour by how close the pair is to its hard block (clearance = dist - d_safe of that pair): solid red
+        // within 5 mm of the block (or past it), blending to a small faint amber dot by 30 mm and beyond.
+        const float u = static_cast<float>(std::clamp((ci.clearance() - 0.005) / 0.025, 0.0, 1.0));
+        const mjtNum r = 0.02 - 0.008 * u;
+        mjtNum size[3] = {r, r, r};
         mjtNum mat[9] = {1,0,0, 0,1,0, 0,0,1};
-        float rgba[4] = {1.0f, 0.0f, 0.0f, 0.8f}; // Red, slightly transparent (0.8 alpha)
+        float rgba[4] = {1.0f, 0.8f * u, 0.3f * u, 0.9f + (0.12f - 0.9f) * u};
         
         mjtNum p1[3] = {ci.p1.x(), ci.p1.y(), ci.p1.z()};
         mjvGeom *g1 = &scn_.geoms[scn_.ngeom++];
@@ -268,6 +320,15 @@ public:
   }
 
   void setMenuProvider(MenuProvider p) { menu_provider_ = std::move(p); }
+  // auto-unstick display, per arm (0 = left, 1 = right): planned gripper path + a horizontal gauge at the bottom
+  // (stuck timer 0..2 s with the 1.0 s search mark, or plan progress while playing) with its status line.
+  void setUnstickPath(int a, std::vector<Eigen::Vector3d> p) { unstick_[a].path = std::move(p); }
+  void setUnstickGauge(int a, const std::string &text, double bar, bool playing) {
+    unstick_[a].text = text;
+    unstick_[a].bar = bar;
+    unstick_[a].playing = playing;
+    unstick_on_ = true;
+  }
 
   // Window (cursor) coords -> framebuffer pixel coords, origin bottom-left.
   void cursorToFb(double x, double y, double &fx, double &fy) {
@@ -417,8 +478,8 @@ public:
                "Clip-Ach L1: %7.3f\nReal-Ach L1: %s",
                pr[0], pr[1], pr[2], rpy_r[0], rpy_r[1], rpy_r[2],
                clip_ach_r, real_str_r);
-      mjr_overlay(mjFONT_BIG, mjGRID_TOPLEFT, vp_full, text_l, nullptr, &con_);
-      mjr_overlay(mjFONT_BIG, mjGRID_TOPRIGHT, vp_full, text_r, nullptr, &con_);
+      mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, vp_full, text_l, nullptr, &con_);   // small: the views stay visible
+      mjr_overlay(mjFONT_NORMAL, mjGRID_TOPRIGHT, vp_full, text_r, nullptr, &con_);
     }
 
     if (has_wall_) {
@@ -435,6 +496,7 @@ public:
       mjr_overlay(mjFONT_BIG, mjGRID_BOTTOMRIGHT, vp_full, wall_txt, nullptr, &con_);
     }
 
+    drawUnstickGauges(vp_full);
     drawMenu(vp_full);
     glfwSwapBuffers(window_);
     return true;
@@ -659,6 +721,21 @@ public:
     joy_sub_l_ = this->create_subscription<sensor_msgs::msg::Joy>(
         "/left/joy", 10, std::bind(&TeleopNode::joy_callback_l, this, _1));
 
+    // auto-unstick: the mappers' shaped push (joy_hand /spacemouse/<arm>/push = [x, y, z, precision])
+    for (int a = 0; a < 2; ++a) {
+      push_sub_[a] = this->create_subscription<std_msgs::msg::Float64MultiArray>(
+          std::string("/spacemouse/") + (a ? "right" : "left") + "/push", 10,
+          [this, a](const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+            if (msg->data.size() < 4) return;
+            std::lock_guard<std::mutex> lk(push_mutex_);
+            push_[a] = Eigen::Vector3d(msg->data[0], msg->data[1], msg->data[2]);
+            push_prec_[a] = msg->data[3] > 0.5;
+            push_t_[a] = std::chrono::steady_clock::now();
+          });
+    }
+    unstick_event_pub_ = this->create_publisher<std_msgs::msg::String>("/ik_solver/unstick_event", 10);
+    unstick_status_pub_ = this->create_publisher<std_msgs::msg::String>("/ik_solver/unstick_status", 10);
+
     joy_sub_r_ = this->create_subscription<sensor_msgs::msg::Joy>(
         "/right/joy", 10, std::bind(&TeleopNode::joy_callback_r, this, _1));
 
@@ -680,7 +757,7 @@ public:
     // Optional per-joint hard locks at startup (exact joint names, e.g.
     // ["arm_l_joint3"]). Hard-locked joints get zero velocity bounds in the
     // QP, so the solver works around them. Toggle live via /teleop_locks.
-    this->declare_parameter<std::vector<std::string>>("hard_locked_joints", std::vector<std::string>{});
+    this->declare_parameter<std::vector<std::string>>("hard_locked_joints", std::vector<std::string>{"lift_joint"});  // lift locked by default
     this->declare_parameter<bool>("collision_debug", true);
     // right_wall scene only: virtual wall-force stiffness (N/m) applied to the
     // leash residual (clipped target - achieved EE) along the wall normal.
@@ -749,12 +826,32 @@ public:
     this->declare_parameter<double>("step_far_m", 0.02);
     this->declare_parameter<double>("step_rot_near_rad", 0.035);
     this->declare_parameter<double>("step_rot_far_rad", 0.35);
+    // IK convergence tolerance (weighted pose error, m): solveStep takes no step below it. -1 = the static
+    // teleop config (2.5e-3), which is a 2.5 mm dead band; the sim found 1e-4 (0.1 mm) jitter-free.
+    this->declare_parameter<double>("ik_tolerance", -1.0);
+    // Continuous fine step (0 = off; when on it replaces adaptive_step): step = step_size + (fine_step -
+    // step_size) * exp(-e / fine_radius), e = the larger arm's weighted pose error. No boundary; the per-tick
+    // motion still grows with e as long as step_size >= (fine_step - step_size) / e^2. Sim: 0.8 / 0.005.
+    this->declare_parameter<double>("fine_step", 0.0);
+    this->declare_parameter<double>("fine_radius", 0.005);
+    // Joint acceleration cap on the solver's step (rad/s^2, 0 = off): ONE factor for all arm joints, so the
+    // gripper keeps its direction (a per-joint cap bends the path). Sim: 15.
+    this->declare_parameter<double>("accel_limit", 0.0);
+    // Auto-unstick (both arms): precision off, SpaceMouse pushed to the max, gripper not moving along it for
+    // 1.0 s -> the native planner (unstick_planner.hpp, background threads) searches a detour / wrist tilt; at
+    // 2.0 s the arm plays it while the other arm holds. Let go = cancel (it stops where it is). auto_unstick.hpp.
+    this->declare_parameter<bool>("unstick_enabled", false);
+    this->declare_parameter<int>("unstick_threads", 8);
+    this->declare_parameter<double>("unstick_max_vel", 1.0);   // rad/s, the timed plan's joint speed limit
+    this->declare_parameter<double>("unstick_max_acc", 2.0);   // rad/s^2
 
     // MuJoCo scene in 3rd_party/robotis_ffw/ that the solver and its viewer
     // load. scene_inverse_kinematic_no_finger.xml = the same model without the
     // 8 RH-P12-RN-A finger bodies (generate_no_finger.py); margins unchanged.
-    this->declare_parameter<std::string>("ik_scene", "scene_inverse_kinematic.xml");
-    this->declare_parameter<std::string>("robot_model", "bg2");
+    // Default = the SG2 SMTM model (same as spacemouse_unified_teleop's robot_model:=smtm default), so running
+    // the node on its own does not silently fall back to the bg2 scene.
+    this->declare_parameter<std::string>("ik_scene", "scene_inverse_kinematic_smtm.xml");
+    this->declare_parameter<std::string>("robot_model", "smtm");
     robot_model_ = this->get_parameter("robot_model").as_string();
 
     // Qpos-rail mode: "ee" (default) keeps spacemouse/quest control; "rail"
@@ -796,6 +893,10 @@ public:
     step_far_m_ = this->get_parameter("step_far_m").as_double();
     step_rot_near_rad_ = this->get_parameter("step_rot_near_rad").as_double();
     step_rot_far_rad_ = this->get_parameter("step_rot_far_rad").as_double();
+    ik_tolerance_ = this->get_parameter("ik_tolerance").as_double();
+    fine_step_ = this->get_parameter("fine_step").as_double();
+    fine_radius_ = this->get_parameter("fine_radius").as_double();
+    accel_limit_ = this->get_parameter("accel_limit").as_double();
 
     parameter_callback_handle_ = this->add_on_set_parameters_callback(
         [this](const std::vector<rclcpp::Parameter> &parameters) {
@@ -866,6 +967,14 @@ public:
               step_rot_near_rad_ = param.as_double();
             } else if (param.get_name() == "step_rot_far_rad") {
               step_rot_far_rad_ = param.as_double();
+            } else if (param.get_name() == "ik_tolerance") {
+              ik_tolerance_ = param.as_double();
+            } else if (param.get_name() == "fine_step") {
+              fine_step_ = param.as_double();
+            } else if (param.get_name() == "fine_radius") {
+              fine_radius_ = std::max(1e-4, param.as_double());
+            } else if (param.get_name() == "accel_limit") {
+              accel_limit_ = param.as_double();
             }
           }
           return result;
@@ -2190,6 +2299,13 @@ private:
 
     last_goal_from_quest_l_ = false;
 
+    // auto-unstick: the mapper's goals are not commands while a plan plays / until it has re-based
+    if (unstick_hold_msg(0, trans, rot_mat, last_mapper_l_trans_, last_mapper_l_rot_, initial_l_,
+                         accum_l_trans_, accum_l_rot_, target_l_, raw_target_l_)) {
+      first_msg_l_ = false;
+      return;
+    }
+
     if (first_msg_l_) {
       last_mapper_l_trans_ = trans;
       last_mapper_l_rot_ = rot_mat;
@@ -2248,6 +2364,13 @@ private:
     Eigen::Matrix3d rot_mat = rot.toRotationMatrix();
 
     last_goal_from_quest_r_ = false;
+
+    // auto-unstick: the mapper's goals are not commands while a plan plays / until it has re-based
+    if (unstick_hold_msg(1, trans, rot_mat, last_mapper_r_trans_, last_mapper_r_rot_, initial_r_,
+                         accum_r_trans_, accum_r_rot_, target_r_, raw_target_r_)) {
+      first_msg_r_ = false;
+      return;
+    }
 
     if (first_msg_r_) {
       last_mapper_r_trans_ = trans;
@@ -2685,7 +2808,7 @@ private:
   bool live_state_published_ = false;
 
   bool hardware_mode_ = true;
-  std::string robot_model_ = "bg2";
+  std::string robot_model_ = "smtm";
   std::atomic<bool> hardware_sync_requested_{false};
   std::string current_mode_ = "BASE";
   bool joy_lift_ = true;
@@ -2826,6 +2949,42 @@ private:
     return (this->now() - rail_stamp_).seconds() < kRailTimeout;
   }
 
+  // ── tuning + auto-unstick state ──
+  double ik_tolerance_ = -1.0, fine_step_ = 0.0, fine_radius_ = 0.005, accel_limit_ = 0.0;
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr push_sub_[2];
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr unstick_event_pub_, unstick_status_pub_;
+  std::string last_unstick_status_;
+  std::mutex push_mutex_;
+  Eigen::Vector3d push_[2] = {Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
+  bool push_prec_[2] = {false, false};
+  std::chrono::steady_clock::time_point push_t_[2];
+  bool unstick_hold_[2] = {false, false}, unstick_hold_released_[2] = {false, false};
+  Eigen::Isometry3d unstick_hold_pose_[2] = {Eigen::Isometry3d::Identity(), Eigen::Isometry3d::Identity()};
+  std::chrono::steady_clock::time_point unstick_hold_t0_[2];
+  // Mapper goal while held (pose_mutex_ held). Returns true = consumed (not a command). When released and the
+  // mapper has re-based (or 0.5 s passed), adopt the hold pose as the fresh baseline for the delta path.
+  bool unstick_hold_msg(int a, const Eigen::Vector3d &trans, const Eigen::Matrix3d &rot, Eigen::Vector3d &last_t,
+                        Eigen::Matrix3d &last_r, Eigen::Isometry3d &initial, Eigen::Vector3d &accum_t,
+                        Eigen::Matrix3d &accum_r, Eigen::Isometry3d &target, Eigen::Isometry3d &raw) {
+    if (!unstick_hold_[a]) return false;
+    last_t = trans;
+    last_r = rot;
+    if (!unstick_hold_released_[a]) return true;
+    const bool acked = (trans - unstick_hold_pose_[a].translation()).norm() < 3e-3;
+    const bool timeout = std::chrono::steady_clock::now() - unstick_hold_t0_[a] > std::chrono::milliseconds(500);
+    if (!acked && !timeout) return true;
+    initial = unstick_hold_pose_[a];
+    accum_t.setZero();
+    accum_r.setIdentity();
+    target = initial;
+    raw = initial;
+    unstick_hold_[a] = false;
+    unstick_hold_released_[a] = false;
+    RCLCPP_INFO(this->get_logger(), "[unstick] %s mapper %s: teleop resumes", a ? "right" : "left",
+                acked ? "re-based" : "re-base timeout (baseline re-anchored)");
+    return true;
+  }
+
 public:
   bool is_hardware_mode() const { return hardware_mode_; }
   bool quest_debug_solver() const { return quest_debug_solver_; }
@@ -2848,6 +3007,58 @@ public:
     };
     return std::min(ramp(pos_err, step_near_m_, step_far_m_),
                     ramp(rot_err, step_rot_near_rad_, step_rot_far_rad_));
+  }
+  double ik_tolerance(double dflt) const { return ik_tolerance_ >= 0.0 ? ik_tolerance_ : dflt; }
+  double fine_step() const { return fine_step_; }
+  double fine_radius() const { return fine_radius_; }
+  double accel_limit() const { return accel_limit_; }
+  // latest push of arm a (zero when stale > 0.2 s, e.g. mapper silent)
+  Eigen::Vector3d push(int a, bool &precision) {
+    std::lock_guard<std::mutex> lk(push_mutex_);
+    precision = push_prec_[a];
+    if (std::chrono::steady_clock::now() - push_t_[a] > std::chrono::milliseconds(200)) return Eigen::Vector3d::Zero();
+    return push_[a];
+  }
+  bool goal_from_quest(int a) {
+    std::lock_guard<std::mutex> lock(pose_mutex_);
+    return a ? last_goal_from_quest_r_ : last_goal_from_quest_l_;
+  }
+  // A plan starts playing: both arms ignore mapper goals (the solver is not stepped, the other arm holds).
+  void unstick_begin_hold() {
+    std::lock_guard<std::mutex> lock(pose_mutex_);
+    for (int a = 0; a < 2; ++a) {
+      unstick_hold_[a] = true;
+      unstick_hold_released_[a] = false;
+    }
+  }
+  // Handback: both targets = the achieved poses now; mapper goals stay ignored until the mapper has re-based
+  // (its goal arrives within 3 mm of that pose) or 0.5 s passed, so the arm never chases a stale goal.
+  void unstick_end_hold(const Eigen::Isometry3d &al, const Eigen::Isometry3d &ar) {
+    {
+      std::lock_guard<std::mutex> lock(pose_mutex_);
+      const Eigen::Isometry3d *ach[2] = {&al, &ar};
+      Eigen::Isometry3d *tgt[2] = {&target_l_, &target_r_}, *raw[2] = {&raw_target_l_, &raw_target_r_};
+      for (int a = 0; a < 2; ++a) {
+        unstick_hold_pose_[a] = *ach[a];
+        *tgt[a] = *ach[a];
+        *raw[a] = *ach[a];
+        unstick_hold_released_[a] = true;
+        unstick_hold_t0_[a] = std::chrono::steady_clock::now();
+      }
+    }
+    publish_pose_changed();  // the mappers re-base ee_goal_ onto the achieved poses
+  }
+  void publish_unstick_event(const std::string &s) {
+    std_msgs::msg::String m;
+    m.data = s;
+    unstick_event_pub_->publish(m);
+  }
+  void publish_unstick_status(const std::string &s) {
+    if (s == last_unstick_status_) return;
+    last_unstick_status_ = s;
+    std_msgs::msg::String m;
+    m.data = s;
+    unstick_status_pub_->publish(m);
   }
   bool is_sync_requested() const { return hardware_sync_requested_; }
   const std::string &get_robot_model() const { return robot_model_; }
@@ -3320,8 +3531,47 @@ int main(int argc, char **argv) {
       dbg_joint_names[adr + k] = std::string(jn ? jn : "?") + (n > 1 ? "_" + std::to_string(k) : "");
   }
 
+  // ── auto-unstick + acceleration cap setup ──
+  int adr14[14];
+  for (int i = 0; i < 14; ++i) {
+    const std::string n = std::string("arm_") + (i < 7 ? "l" : "r") + "_joint" + std::to_string(i % 7 + 1);
+    adr14[i] = m->jnt_qposadr[mj_name2id(m, mjOBJ_JOINT, n.c_str())];
+  }
+  const int lift_jid = mj_name2id(m, mjOBJ_JOINT, "lift_joint");
+  const int adr_lift = lift_jid >= 0 ? m->jnt_qposadr[lift_jid] : -1;
+  auto q14_now = [&]() {
+    Eigen::Matrix<double, 14, 1> q;
+    for (int i = 0; i < 14; ++i) q[i] = d->qpos[adr14[i]];
+    return q;
+  };
+  std::unique_ptr<ffw_unstick::Planner> planner;
+  if (node->get_parameter("unstick_enabled").as_bool()) {
+    ffw_unstick::Options uo;
+    uo.threads = std::max<int>(1, node->get_parameter("unstick_threads").as_int());
+    planner = std::make_unique<ffw_unstick::Planner>(m, col_cfg, uo);  // plans respect the current d_safe
+    planner->setLimits(node->get_parameter("unstick_max_vel").as_double(),
+                       node->get_parameter("unstick_max_acc").as_double());
+    planner->setBaseQpos(d->qpos);
+    RCLCPP_INFO(node->get_logger(), "[unstick] native planner ready (%d threads)", uo.threads);
+  }
+  ffw_teleop::AutoUnstick au[2] = {ffw_teleop::AutoUnstick(planner.get(), 'l'),
+                                   ffw_teleop::AutoUnstick(planner.get(), 'r')};
+  ffw_teleop::Vec7 unstick_qprev[2] = {q14_now().head<7>(), q14_now().tail<7>()};
+  int unstick_drawn[2] = {-1, -1};
+  mjData *dk = mj_makeData(m);  // scratch data for drawing the planned gripper paths
+  const auto unstick_t0 = std::chrono::steady_clock::now();
+  Eigen::Matrix<double, 14, 1> cmd_q = q14_now(), cmd_v = Eigen::Matrix<double, 14, 1>::Zero();
+  bool cmd_valid = false;
+
+  // Fixed 100 Hz clock (absolute deadlines: work + render time does not add to the period). If a tick overruns by
+  // more than 50 ms the clock re-anchors instead of bursting to catch up.
+  auto next_tick = std::chrono::steady_clock::now();
   while (viewer.enabled() && rclcpp::ok()) {
     const auto tick_start = std::chrono::steady_clock::now();
+    const double unstick_now = std::chrono::duration<double>(tick_start - unstick_t0).count();
+    if (planner) planner->setBaseQpos(d->qpos);  // head etc. for the next plan
+    const Eigen::Matrix<double, 14, 1> q14_tick_start = q14_now();
+    if (cmd_valid && (q14_tick_start - cmd_q).cwiseAbs().maxCoeff() > 1e-9) cmd_valid = false;  // moved elsewhere
     const double loop_dt = std::chrono::duration<double>(tick_start - prev_tick_start).count();
     prev_tick_start = tick_start;
     bool solved_this_tick = false;
@@ -3532,6 +3782,7 @@ int main(int argc, char **argv) {
     // Run one gradient step continuously in ALL modes.
     // In BASE mode, targets are stationary except for synchronized Z movement.
     ffw_ik::SolverConfig active_cfg = solver_cfg;
+    active_cfg.tolerance = node->ik_tolerance(solver_cfg.tolerance);
     if (node->is_solving_to_home()) {
       active_cfg.joint_vel_limit = 0.5; // limit to 0.5 rad/s for slow/safe homing/solving
     } else {
@@ -3543,11 +3794,41 @@ int main(int argc, char **argv) {
       double pl, rl, pr, rr;
       gap(current_target_l, prev_achieved_l, pl, rl);
       gap(current_target_r, prev_achieved_r, pr, rr);
-      active_cfg.step_size = node->adaptive_step_size(std::max(pl, pr), std::max(rl, rr), solver_cfg.step_size);
+      if (node->fine_step() > 0.0) {
+        // continuous: fine_step at zero error decaying to step_size, from the larger arm's weighted pose error
+        const double e = std::max(std::hypot(pl, solver_cfg.ori_weight * rl), std::hypot(pr, solver_cfg.ori_weight * rr));
+        active_cfg.step_size = solver_cfg.step_size +
+                               (node->fine_step() - solver_cfg.step_size) * std::exp(-e / node->fine_radius());
+      } else {
+        active_cfg.step_size = node->adaptive_step_size(std::max(pl, pr), std::max(rl, rr), solver_cfg.step_size);
+      }
     }
 
     ffw_ik::StepResult res;
-    if (!rail_gs) {
+    // auto-unstick gate: spacemouse ARM teleop only (no rail, homing, sync, quest goal)
+    const bool unstick_allowed = planner && node->get_mode() == "ARM" && !rail_gs && !node->is_solving_to_home() &&
+                                 !node->is_sync_requested();
+    int unstick_playing = -1, unstick_done = -1;
+    for (int a = 0; a < 2; ++a)
+      if (au[a].state() == ffw_teleop::AutoUnstick::PLAYING) unstick_playing = a;
+    if (unstick_playing >= 0 && !unstick_allowed) {
+      au[unstick_playing].abort(rail_gs ? "rail mode" : node->is_solving_to_home() ? "homing" : "mode / sync");
+      unstick_done = unstick_playing;
+    } else if (unstick_playing >= 0) {
+      // the plan drives this arm: no solveStep, the other arm holds still (the plan assumes it does)
+      const int a = unstick_playing;
+      bool prec = false, done = false;
+      const ffw_teleop::Vec7 x = au[a].play(node->push(a, prec), done);
+      for (int i = 0; i < 7; ++i) d->qpos[adr14[7 * a + i]] = x[i];
+      if (done) unstick_done = a;
+      ee_settled = false;
+    }
+    if (unstick_playing >= 0) {
+      mj_fwdPosition(m, d);
+      solver.computeContacts(d, active_cfg.topk_contacts, res.contacts, &col_cfg);
+      res.min_dist = res.contacts.closest.empty() ? 0.30 : res.contacts.closest.front().dist;
+      res.converged = true;
+    } else if (!rail_gs) {
       // Idle sleep: once the target is converged/stalled and nothing new has
       // arrived (target_moved above), skip the gradient step entirely and
       // hold the current qpos -- mirrors apply_rail_sync's own rail_dirty_
@@ -3583,6 +3864,19 @@ int main(int argc, char **argv) {
         const auto solve_t0 = std::chrono::steady_clock::now();
         res = solver.solveStep(d, current_target_l, current_target_r, active_cfg,
                                col_cfg, err_hist, dist_hist);
+        if (node->accel_limit() > 0.0 && cmd_valid && !node->is_solving_to_home()) {
+          // one factor a in [0,1] for all arm joints: |a*vd - v| <= A*dt per joint (direction kept)
+          const double dt = 0.01, dvm = node->accel_limit() * dt;
+          double hi = 1.0;
+          for (int i = 0; i < 14; ++i) {
+            const double vd = (d->qpos[adr14[i]] - cmd_q[i]) / dt;
+            if (std::abs(vd) < 1e-12) continue;
+            hi = std::min(hi, std::max((cmd_v[i] + dvm) / vd, (cmd_v[i] - dvm) / vd));
+          }
+          const double ac = std::clamp(hi, 0.0, 1.0);
+          if (ac < 1.0)
+            for (int i = 0; i < 14; ++i) d->qpos[adr14[i]] = cmd_q[i] + ac * (d->qpos[adr14[i]] - cmd_q[i]);
+        }
         solve_time = std::chrono::duration<double>(std::chrono::steady_clock::now() - solve_t0).count();
         solved_this_tick = true;
         dbg_target_l = current_target_l;
@@ -3724,6 +4018,63 @@ int main(int argc, char **argv) {
               d->site_xmat + 9 * right_id)
               .cast<double>();
     }
+    // ── auto-unstick: handback, or one stall detector per arm ──
+    if (unstick_done >= 0) {
+      const int a = unstick_done;
+      node->unstick_end_hold(achieved_l, achieved_r);
+      au[a].handback(unstick_now);
+      node->publish_unstick_event(std::string("handback ") + (a ? "right" : "left"));
+      err_hist.clear();
+      dist_hist.clear();
+      ee_settled = false;
+      prev_target_l = achieved_l;
+      prev_target_r = achieved_r;
+      prev_raw_target_l = achieved_l;
+      prev_raw_target_r = achieved_r;
+    } else if (unstick_playing < 0) {
+      for (int a = 0; a < 2; ++a) {
+        bool prec = false;
+        const Eigen::Vector3d push = node->push(a, prec);
+        if (!unstick_allowed || node->goal_from_quest(a)) {
+          au[a].pause();
+          continue;
+        }
+        const Eigen::Matrix<double, 14, 1> q14 = q14_now();
+        if (au[a].tick(unstick_now, push, prec, (a ? achieved_r : achieved_l).translation(), q14,
+                       adr_lift >= 0 ? d->qpos[adr_lift] : 0.0)) {
+          au[a].startPlayback(q14.segment<7>(7 * a), unstick_qprev[a]);
+          au[1 - a].pause();
+          node->unstick_begin_hold();
+          node->publish_unstick_event(std::string("start ") + (a ? "right" : "left"));
+          break;
+        }
+      }
+    }
+    unstick_qprev[0] = q14_tick_start.head<7>();
+    unstick_qprev[1] = q14_tick_start.tail<7>();
+    if (planner) {
+      for (int a = 0; a < 2; ++a) {
+        if (au[a].version() != unstick_drawn[a]) {  // (re)compute the planned gripper path for the viewer
+          unstick_drawn[a] = au[a].version();
+          std::vector<Eigen::Vector3d> path;
+          const auto &P = au[a].shownPlan();
+          const int site = a ? right_id : left_id;
+          mju_copy(dk->qpos, d->qpos, m->nq);
+          for (size_t i = 0; site >= 0 && i < P.size(); i += 5) {
+            for (int j = 0; j < 7; ++j) dk->qpos[adr14[7 * a + j]] = P[i][j];
+            mj_kinematics(m, dk);
+            path.emplace_back(dk->site_xpos[3 * site], dk->site_xpos[3 * site + 1], dk->site_xpos[3 * site + 2]);
+          }
+          viewer.setUnstickPath(a, path);
+        }
+        const bool pl = au[a].state() == ffw_teleop::AutoUnstick::PLAYING;
+        const std::string st = au[a].status();
+        viewer.setUnstickGauge(a, std::string(a ? "RIGHT: " : "LEFT: ") + st,
+                               pl ? au[a].progress() : au[a].stuckTime() / 2.0, pl);
+      }
+      node->publish_unstick_status("L: " + au[0].status() + " | R: " + au[1].status());
+    }
+
     // Feed the achieved pose to the quest pose callbacks (ROS thread) so they
     // can leash the absolute goal against it.
     node->set_achieved_poses(achieved_l, achieved_r, left_id >= 0, right_id >= 0);
@@ -3908,15 +4259,27 @@ int main(int argc, char **argv) {
       break;
     }
 
+    {
+      const Eigen::Matrix<double, 14, 1> q = q14_now();
+      const bool cont = cmd_valid && !rail_gs && !node->is_solving_to_home() &&
+                        (q - cmd_q).cwiseAbs().maxCoeff() < 0.05;  // a jump = sync / pose load: restart
+      cmd_v = cont ? Eigen::Matrix<double, 14, 1>((q - cmd_q) / 0.01) : Eigen::Matrix<double, 14, 1>::Zero();
+      cmd_q = q;
+      cmd_valid = !rail_gs && !node->is_solving_to_home();
+    }
     node->publish_joints(m, d);
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(10)); // 100 Hz simulation/render loop
+    next_tick += std::chrono::milliseconds(10);  // 100 Hz simulation/render loop
+    std::this_thread::sleep_until(next_tick);
+    if (std::chrono::steady_clock::now() > next_tick + std::chrono::milliseconds(50))
+      next_tick = std::chrono::steady_clock::now();
   }
 
   if (rclcpp::ok()) {
     rclcpp::shutdown();
   }
   ros_thread.join();
+  planner.reset();  // stops the planner process (and its workers)
+  mj_deleteData(dk);
 
   mj_deleteData(d);
   mj_deleteData(real_d);
