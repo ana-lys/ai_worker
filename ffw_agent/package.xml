@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>ffw_agent</name>
+  <version>0.1.0</version>
+  <description>
+    Client (PC) side setup for talking to the FFW robot over the room LAN:
+    Fast DDS profile that keeps ROS traffic on the wired LAN through the robot router, plus setup notes.
+  </description>
+  <maintainer email="shatapdude@gmail.com">ana-lys</maintainer>
+  <license>Apache 2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

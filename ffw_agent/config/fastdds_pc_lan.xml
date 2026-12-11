@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- PC side. Keeps DDS on the wired LAN card + loopback/SHM only (never tailscale / wifi / docker)
+     and contacts the robot (192.168.6.2) directly through the robot router (route 192.168.6.0/24 via 192.168.0.157).
+     If this PC's wired card is not eno1, change the interface name below (ip -br link). Setup: ../README.md -->
+<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>lan_udp</transport_id>
+        <type>UDPv4</type>
+        <interfaces>
+          <allowlist>
+            <interface name="eno1"/>
+            <interface name="lo"/>
+          </allowlist>
+        </interfaces>
+        <maxInitialPeersRange>32</maxInitialPeersRange>
+      </transport_descriptor>
+      <transport_descriptor>
+        <transport_id>shm</transport_id>
+        <type>SHM</type>
+      </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="ffw_lan" is_default_profile="true">
+      <rtps>
+        <userTransports>
+          <transport_id>lan_udp</transport_id>
+          <transport_id>shm</transport_id>
+        </userTransports>
+        <useBuiltinTransports>false</useBuiltinTransports>
+        <builtin>
+          <initialPeersList>
+            <locator><udpv4><address>239.255.0.1</address></udpv4></locator>
+            <locator><udpv4><address>127.0.0.1</address></udpv4></locator>
+            <locator><udpv4><address>192.168.6.2</address></udpv4></locator>
+          </initialPeersList>
+        </builtin>
+      </rtps>
+    </participant>
+  </profiles>
+</dds>

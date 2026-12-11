@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Robot side (ffw_sg2 container, eth0 = 192.168.6.2 behind the robot router; router WAN 192.168.0.157 has DMZ to it).
+     Keeps DDS on eth0 + loopback/SHM only, never tailscale0 / docker0.
+     No PC address in here: every PC runs ffw_agent/config/fastdds_pc_lan.xml, which contacts 192.168.6.2,
+     and the robot answers whoever announced itself. PC setup: ffw_agent/README.md.
+     Set by ffw_sg2_smtm_follower_ai_stream.launch.py (lan_dds:=false disables it). -->
+<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>lan_udp</transport_id>
+        <type>UDPv4</type>
+        <interfaces>
+          <allowlist>
+            <interface name="eth0"/>
+            <interface name="lo"/>
+          </allowlist>
+        </interfaces>
+        <maxInitialPeersRange>32</maxInitialPeersRange>
+      </transport_descriptor>
+      <transport_descriptor>
+        <transport_id>shm</transport_id>
+        <type>SHM</type>
+      </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="ffw_lan" is_default_profile="true">
+      <rtps>
+        <userTransports>
+          <transport_id>lan_udp</transport_id>
+          <transport_id>shm</transport_id>
+        </userTransports>
+        <useBuiltinTransports>false</useBuiltinTransports>
+        <builtin>
+          <initialPeersList>
+            <locator><udpv4><address>239.255.0.1</address></udpv4></locator>
+            <locator><udpv4><address>127.0.0.1</address></udpv4></locator>
+          </initialPeersList>
+        </builtin>
+      </rtps>
+    </participant>
+  </profiles>
+</dds>

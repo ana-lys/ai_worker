@@ -31,6 +31,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.actions import IncludeLaunchDescription
 from launch.actions import RegisterEventHandler
+from launch.actions import SetEnvironmentVariable
 from launch.actions import TimerAction
 from launch.conditions import IfCondition
 from launch.conditions import UnlessCondition
@@ -152,7 +153,22 @@ def generate_launch_description():
                                           'lossless Z16 depth (zstd) at 480x270@15. The D405 USB2 bus is '
                                           'shared with the Dynamixel controller (FT4232H); set true if '
                                           'BULK_READ_FAIL/joint_states dropouts reappear.'),
+        DeclareLaunchArgument('lan_dds', default_value='true',
+                              description='Keep DDS on the LAN path through the robot router (DMZ) '
+                                          'with config/ffw_sg2_smtm/fastdds_robot_lan.xml, off '
+                                          'tailscale. The PC needs the route 192.168.6.0/24 via '
+                                          '192.168.0.157 and ffw_agent/config/fastdds_pc_lan.xml. false = Fast DDS '
+                                          'defaults (or an already exported '
+                                          'FASTRTPS_DEFAULT_PROFILES_FILE).'),
     ]
+
+    # Set before any node starts so every process of this bringup (and its includes) uses it.
+    lan_dds_profile = SetEnvironmentVariable(
+        'FASTRTPS_DEFAULT_PROFILES_FILE',
+        os.path.join(get_package_share_directory('ffw_bringup'),
+                     'config', 'ffw_sg2_smtm', 'fastdds_robot_lan.xml'),
+        condition=IfCondition(LaunchConfiguration('lan_dds')),
+    )
 
     start_rviz = LaunchConfiguration('start_rviz')
     use_sim = LaunchConfiguration('use_sim')
@@ -572,6 +588,7 @@ def generate_launch_description():
 
     return LaunchDescription(
         declared_arguments + [
+            lan_dds_profile,
             control_node,
             robot_state_pub_node,
             joint_state_broadcaster_spawner,
