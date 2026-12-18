@@ -9,3 +9,7 @@ string[] frozen_joints
 # Task weight per arm; 0.0 while that arm group is disabled.
 float64 left_weight_scale
 float64 right_weight_scale
+
+# Keep-out zones placed from the live female row (include/smtm_zones.hpp): 6 numbers per box,
+# center xyz then half sizes xyz, world frame. Empty = none placed.
+float64[] zone_boxes

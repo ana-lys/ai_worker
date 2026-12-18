@@ -193,7 +193,14 @@ static bool bodyHasPrefix(const mjModel* m, int geom, const std::string& prefix)
 
 // d_safe for one contact: the first matching pair_margins entry, else
 // collision_margin.
+static bool geomIsZone(const mjModel* m, int geom) {
+    const char* name = geom >= 0 ? mj_id2name(m, mjOBJ_GEOM, geom) : nullptr;
+    return name && std::strncmp(name, "zone_", 5) == 0;
+}
+
 static double contactMargin(const mjModel* m, const mjContact& c, const CollisionCostConfig& col) {
+    if (col.zone_margin >= 0.0 && (geomIsZone(m, c.geom1) || geomIsZone(m, c.geom2)))
+        return col.zone_margin;
     for (const PairMargin& pm : col.pair_margins) {
         if ((bodyHasPrefix(m, c.geom1, pm.body_prefix_a) && bodyHasPrefix(m, c.geom2, pm.body_prefix_b)) ||
             (bodyHasPrefix(m, c.geom1, pm.body_prefix_b) && bodyHasPrefix(m, c.geom2, pm.body_prefix_a)))
@@ -567,6 +574,45 @@ StepResult IKSolver::solveStep(
         }
     }
 
+    // ── Joint posture target: 1/2 w sum (q_i + dq_i - t_i)^2 over the DOFs with a target ──
+    Eigen::VectorXd posture_mask = Eigen::VectorXd::Zero(nv_);
+    if (cfg.posture_weight > 0.0 && static_cast<int>(cfg.posture_target.size()) == nv_) {
+        for (int i = 0; i < nv_; ++i) {
+            const double t = cfg.posture_target[i];
+            if (!std::isfinite(t) || !free_dof[i]) continue;
+            const int qa = m_->jnt_qposadr[m_->dof_jntid[i]];
+            g_sec_(i) += cfg.posture_weight * (d->qpos[qa] - t);
+            posture_mask(i) = 1.0;
+        }
+    }
+
+    // ── Joint-limit room: an arm joint inside the band is pulled away from its limit (null space, rate-capped) ──
+    Eigen::VectorXd room_mask = Eigen::VectorXd::Zero(nv_);
+    if (cfg.limit_room_weight > 0.0 && cfg.limit_room_band > 0.0) {
+        if (room_dof_.size() != static_cast<size_t>(nv_)) {
+            room_dof_.assign(nv_, 0);
+            for (int i = 0; i < nv_; ++i) {
+                const int jid = m_->dof_jntid[i];
+                const char *jn = mj_id2name(m_, mjOBJ_JOINT, jid);
+                room_dof_[i] = m_->jnt_limited[jid] && jn && std::strstr(jn, "arm_") != nullptr;
+            }
+        }
+        for (int i = 0; i < nv_; ++i) {
+            if (!room_dof_[i] || !free_dof[i]) continue;
+            const int jid = m_->dof_jntid[i];
+            const double lo = m_->jnt_range[2 * jid], hi = m_->jnt_range[2 * jid + 1];
+            if (hi - lo < 2.5 * cfg.limit_room_band) continue;
+            const double q = d->qpos[m_->jnt_qposadr[jid]];
+            const double mlo = q - lo, mhi = hi - q;
+            double push = 0.0;  // desired joint change this solve (+ = away from the lower limit)
+            if (mlo < cfg.limit_room_band) push = std::min(cfg.limit_room_band - mlo, cfg.limit_room_step);
+            else if (mhi < cfg.limit_room_band) push = -std::min(cfg.limit_room_band - mhi, cfg.limit_room_step);
+            if (push == 0.0) continue;
+            g_sec_(i) += -cfg.limit_room_weight * push;  // = w (q - target), target = q + push
+            room_mask(i) = 1.0;
+        }
+    }
+
     // ── EE-task null-space projector over the unfrozen DOFs ──
     have_N_ = false;
     if (cfg.project_secondary) {
@@ -595,6 +641,24 @@ StepResult IKSolver::solveStep(
         for (int i = 0; i < nv_; ++i)
             if (!free_dof[i]) v(i) = 0.0;
         H_.noalias() += fc.first * v * v.transpose();
+    }
+    // posture curvature along the directions its gradient acts in (N^T M N with the projector, so it adds no
+    // stiffness against the EE task; without it the null-space step only sees the tiny damping and overshoots)
+    if (posture_mask.any()) {
+        if (have_N_) {
+            Eigen::MatrixXd MN = posture_mask.asDiagonal() * N_;
+            H_.noalias() += cfg.posture_weight * N_.transpose() * MN;
+        } else {
+            H_.diagonal() += cfg.posture_weight * posture_mask;
+        }
+    }
+    if (room_mask.any()) {
+        if (have_N_) {
+            Eigen::MatrixXd MN = room_mask.asDiagonal() * N_;
+            H_.noalias() += cfg.limit_room_weight * N_.transpose() * MN;
+        } else {
+            H_.diagonal() += cfg.limit_room_weight * room_mask;
+        }
     }
     for (int i = 0; i < nv_; ++i)
         if (!free_dof[i]) g_sec_(i) = 0.0;

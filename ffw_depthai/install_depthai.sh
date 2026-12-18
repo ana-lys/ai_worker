@@ -25,6 +25,7 @@ cmake -B build -S . \
     -DBUILD_SHARED_LIBS=ON \
     -DDEPTHAI_BUILD_EXAMPLES=OFF \
     -DDEPTHAI_BUILD_TESTS=OFF \
+    -DDEPTHAI_ENABLE_DEVICE_RVC4_FW=OFF \
     -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR"
 
 echo "Building depthai-core..."

@@ -38,7 +38,7 @@ using Vec7 = Eigen::Matrix<double, 7, 1>;
 
 struct UnstickPlan {
   int id = 0;
-  std::string kind;  // direct | detour | tilt | detour+tilt | none | edge
+  std::string kind;  // direct | detour | tilt | detour+tilt | none
   int nj = 0;
   double solve_s = 0, reach = 0, tilt_deg = 0, dist = 0;
   std::vector<Vec7> X;  // the requesting arm, 100 Hz
@@ -61,7 +61,13 @@ class PlannerIface {
 
 class AutoUnstick {
  public:
-  static constexpr double kHz = 100, kSearch = 1.0, kExec = 2.0, kVStuck = 0.02, kMaxed = 0.95;
+  static constexpr double kHz = 100, kSearch = 1.0, kExec = 2.0, kVStuck = 0.02;
+  // Push thresholds on the RAW stick deflection (the push signal is cubed: raw = cbrt(|push|)), with hysteresis so a
+  // relaxing hand is not read as a let-go: arm at 98 % (as before); once stuck / searching, keep it while >= 78 % and
+  // within ~40 deg of the push; while playing, keep going while >= 53 % and within ~56 deg (20 % looser than the
+  // former 98 % / 67 % / 45 deg).
+  static constexpr double kArmRaw = 0.983, kHoldRaw = 0.78, kPlayRaw = 0.53;
+  static constexpr double kHoldCos = 0.76, kPlayCos = 0.56;
   static constexpr int kWin = 50;  // 0.5 s
   enum State { TELEOP, PLAYING };
 
@@ -86,11 +92,12 @@ class AutoUnstick {
             const Eigen::Matrix<double, 14, 1> &q14, double lift) {
     hist_.push_back(p);
     if (hist_.size() > kWin + 1) hist_.pop_front();
-    const double n = inp.norm();
-    const bool maxed = !precision && n >= kMaxed;
+    const double n = inp.norm(), raw = std::cbrt(n);
+    const bool engaged = timer_ > 0 || req_id_ > 0 || blocked_;  // stuck timer running / searching / no-fix hold
+    const bool maxed = !precision && raw >= (engaged ? kHoldRaw : kArmRaw);
     if (!maxed) blocked_ = false;
     const Eigen::Vector3d d = n > 1e-9 ? Eigen::Vector3d(inp / n) : Eigen::Vector3d::Zero();
-    if (maxed && (!has_ref_ || d.dot(ref_) < 0.95)) {
+    if (maxed && (!has_ref_ || d.dot(ref_) < (engaged ? kHoldCos : 0.95))) {
       ref_ = d;
       has_ref_ = true;
       clearPending();
@@ -120,7 +127,7 @@ class AutoUnstick {
       std::printf("[unstick %c] plan %s in %.2f s (line %.1f cm, max tilt %.1f deg, %zu ticks)\n", side_, plan_.kind.c_str(),
                   now - req_t_, plan_.dist * 100, plan_.tilt_deg, plan_.X.size());
       if (plan_.X.size() < 2) {
-        status_ = plan_.kind == "edge" ? "at the box edge: nothing to do" : "no fix found (let go to re-arm)";
+        status_ = "no fix found (let go to re-arm)";
         blocked_ = true;
         clearPending();
         return false;
@@ -149,7 +156,7 @@ class AutoUnstick {
   // Playback tick: returns this arm's command. Sets done=true on the last tick (then call handback).
   Vec7 play(const Eigen::Vector3d &inp, bool &done) {
     const double n = inp.norm();
-    const bool same = n > 0.3 && inp.dot(ref_) / n > 0.7;
+    const bool same = std::cbrt(n) > kPlayRaw && inp.dot(ref_) / n > kPlayCos;
     if (!same && !cancel_) {
       cancel_ = true;
       status_ = "let go: cancelling";

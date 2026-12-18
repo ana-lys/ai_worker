@@ -55,6 +55,43 @@ def resolve(section):
 SHAPES, PADS, TIPS = resolve("shapes"), resolve("pads"), resolve("tips")
 JAW = _doc.get("jaw", {"open_deg": -90.0, "closed_deg": 90.0})                  # top-jaw range, deg
 JAW_RANGE = f'{math.radians(JAW["open_deg"]):.5f} {math.radians(JAW["closed_deg"]):.5f}'
+
+# ── 2026-11-27 real-footage calibration (smmt_live_bundle, 2026-12-05) ──────────────────────────────────────────────
+# assets/ffw_bg2/camera_r_final_v3.json: the real D405 colour camera in arm_r_link7 (depth ICP + RGB silhouette fit,
+# user roll -1.75 deg), vs the CAD mount t (0.68, -0.06, 0.75) mm, rotvec (-0.71, 0.84, 1.15) deg; assets/ffw_bg2/
+# jaw_boot.json: the top jaw's visual mesh sits -1.308 mm along the hinge axis. Same as the bundle's fix_xml.py and the
+# Isaac FFW_SG2_SMTM_v3b.usd. Real -> model jaw: gripper_r_joint1(model) = 0.7858 * gripper_r_joint1(real) - 0.7602.
+CALIB = json.loads((HERE / "assets/ffw_bg2/camera_r_final_v3.json").read_text())
+
+
+def _mat_to_quat_wxyz(M):   # rotation matrix (row lists) -> unit quaternion w, x, y, z (w >= 0)
+    tr = M[0][0] + M[1][1] + M[2][2]
+    if tr > 0:
+        S = math.sqrt(tr + 1.0) * 2; q = [0.25 * S, (M[2][1] - M[1][2]) / S, (M[0][2] - M[2][0]) / S, (M[1][0] - M[0][1]) / S]
+    elif M[0][0] > M[1][1] and M[0][0] > M[2][2]:
+        S = math.sqrt(1.0 + M[0][0] - M[1][1] - M[2][2]) * 2; q = [(M[2][1] - M[1][2]) / S, 0.25 * S, (M[0][1] + M[1][0]) / S, (M[0][2] + M[2][0]) / S]
+    elif M[1][1] > M[2][2]:
+        S = math.sqrt(1.0 + M[1][1] - M[0][0] - M[2][2]) * 2; q = [(M[0][2] - M[2][0]) / S, (M[0][1] + M[1][0]) / S, 0.25 * S, (M[1][2] + M[2][1]) / S]
+    else:
+        S = math.sqrt(1.0 + M[2][2] - M[0][0] - M[1][1]) * 2; q = [(M[1][0] - M[0][1]) / S, (M[0][2] + M[2][0]) / S, (M[1][2] + M[2][1]) / S, 0.25 * S]
+    n = math.sqrt(sum(v * v for v in q)); q = [v / n for v in q]
+    return [-v for v in q] if q[0] < 0 else q
+
+
+def _mm(A, B): return [[sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+# optical frame (x right, y down, z forward) in link7 -> camera_r_link body (wrist_cam_r xyaxes "0 -1 0 0 0 1" at its origin):
+# R_body = R_opt * diag(1,-1,-1) * R_mjcam_in_body^T, R_mjcam_in_body columns = camera x, y, z in the body = (0,-1,0) (0,0,1) (-1,0,0)
+_R_opt = CALIB["rgb_cam_in_link7"]["R"]
+_R_body = _mm(_mm(_R_opt, [[1, 0, 0], [0, -1, 0], [0, 0, -1]]), [[0, -1, 0], [0, 0, 1], [-1, 0, 0]])
+CAM_R_POS = " ".join(f"{v:.6f}" for v in CALIB["rgb_cam_in_link7"]["t_m"])
+CAM_R_QUAT = " ".join(f"{v:.6f}" for v in _mat_to_quat_wxyz(_R_body))
+CAM_R_FOVY = math.degrees(2 * math.atan(240 / (0.5 * (392.76715087890625 + 392.2668151855469))))   # 640x480, mean f (Isaac K_EFF)
+_JAW_AXIS = [-0.003387, 0.999994, -0.000015]
+_n = math.sqrt(sum(v * v for v in _JAW_AXIS))
+JAW_VISUAL_SHIFT = " ".join(f"{-1.308e-3 * v / _n:.7f}" for v in _JAW_AXIS)   # jaw_boot.json "shift along axis" median
+JAW_RANGE = f'{CALIB["jaw_joint_limits_recommended"][0]:.5f} {math.radians(JAW["closed_deg"]):.5f}'   # real jaw opens past the CAD stop
 def flex_box_xml(name, p, indent, contype, conaffinity):
     """Soft box: flexcomp grid (dim 3, trilinear), pinned on one face; or a plain box geom in preview mode.
     The grid always has 2 vertices along the pinned axis: with more, trilinear mode pins only some of that face's nodes."""
@@ -182,11 +219,11 @@ f'''{I}<!-- smtm: wrist mesh (link7 frame) replacing arm_r_link7.stl: everything
 ''')
 
 t = once(t, f'{I}<body name="camera_r_link" pos="0.09823751 4.406892e-14 -0.07248944" quat="0.4754351 -0.4754351 0.5234133 0.5234133">\n',
-f'''{I}<!-- smtm: slanted mount = old pose moved by the holder delta (exactly 45 deg about link7 y);
-{I}     2026-11-27 extender flipped (wide end on CBASE, narrow end to the D405): +(3.852, -0.016, 9.194) mm, no rotation -->
-{I}<body name="camera_r_link" pos="0.106251 -0.000017 -0.107109" quat="0.238971 -0.238915 0.665488 0.665536">
-{I}  <!-- render camera: looks along camera_r_link +x, image up = +z -->
-{I}  <camera name="wrist_cam_r" xyaxes="0 -1 0 0 0 1" fovy="58"/>
+f'''{I}<!-- smtm: slanted mount; calibrated to the real D405 colour camera (assets/ffw_bg2/camera_r_final_v3.json, 2026-11-27 fit).
+{I}     CAD mount was pos="0.106251 -0.000017 -0.107109" quat="0.238971 -0.238915 0.665488 0.665536" -->
+{I}<body name="camera_r_link" pos="{CAM_R_POS}" quat="{CAM_R_QUAT}">
+{I}  <!-- render camera: looks along camera_r_link +x, image up = +z; fovy from the real K (640x480, mean f 392.52) -->
+{I}  <camera name="wrist_cam_r" xyaxes="0 -1 0 0 0 1" fovy="{CAM_R_FOVY:.3f}"/>
 ''')
 
 # right link7: ffw_bg2's 384.4 g included the RH-P12 base the smtm wrist removed -> link7 alone; camera = D405 60 g
@@ -207,7 +244,8 @@ t = t[:start] + f'''{I}<!-- smtm gripper: top jaw on the XM540 axis; 0 = the jaw
 {I}<body name="gripper_r_top_smtm">
 {I}  {inertial_xml("gripper_r_top_smtm")}
 {I}  <joint name="gripper_r_joint1" class="gripper" pos="0.0060662 -0.0245411 -0.13275" axis="-0.003387 0.999994 -0.000015" range="{JAW_RANGE}"/>
-{I}  <geom name="r_grip_top_visual" type="mesh" rgba="0.95 0.95 0.95 1" mesh="arm_r_gripper_top_smtm" contype="0" conaffinity="0"/>
+{I}  <!-- visual mesh shifted -1.308 mm along the hinge axis (jaw_boot.json real-footage fit); collision, joint, inertia unchanged -->
+{I}  <geom name="r_grip_top_visual" pos="{JAW_VISUAL_SHIFT}" type="mesh" rgba="0.95 0.95 0.95 1" mesh="arm_r_gripper_top_smtm" contype="0" conaffinity="0"/>
 {I}  <!-- top-jaw collision shapes from smtm_collision.json (body frame = link7 frame at jaw angle 0) -->
 ''' + shapes_xml("top", I + "  ", "0.8 0.3 0.3 0.3") + pads_xml("top", I + "  ") + f'''{I}</body>
 ''' + t[end:]
@@ -450,6 +488,14 @@ if PREVIEW:                                  # editor preview: pads as boxes, ab
     (PREVIEW / "scene_smtm_preview.xml").write_text(sp)
     print(f"wrote preview to {PREVIEW}")
     sys.exit(0)
+# right wrist roll (arm_r_joint5): +-2.0 rad instead of the Robotis model's +-1.57. The SG2 actuator allows +-pi
+# (ros2_control Min/Max Position Limit +-262144 = +-pi); +-1.57 pinned j5 in 21 % of the real run ticks and blocked
+# reachable inserts (sim 2026-12-14: 11/12 tight cases vs 10/12, 2 arm switches instead of 6, 6 s faster on average).
+R_J5_RANGE = "-2.0 2.0"
+t, n_j5 = re.subn(r'(<joint name="arm_r_joint5"[^>]*range=")[^"]*(")', rf'\g<1>{R_J5_RANGE}\g<2>', t)
+assert n_j5 == 1, n_j5
+t, n_j5a = re.subn(r'(<position name="5RA_actuator_arm_r_joint5"[^>]*ctrlrange=")[^"]*(")', rf'\g<1>{R_J5_RANGE}\g<2>', t)
+assert n_j5a == 1, n_j5a  # the position actuator's command range too (MuJoCo sims drive it)
 (HERE / "ffw_bg2_smtm.xml").write_text(t)
 scene = once((HERE / "scene.xml").read_text(), '<include file="ffw_bg2.xml"/>', '<include file="ffw_bg2_smtm.xml"/>')
 scene = once(scene, '<mujoco model="ffw scene alx6186">', '<mujoco model="ffw scene smtm">')

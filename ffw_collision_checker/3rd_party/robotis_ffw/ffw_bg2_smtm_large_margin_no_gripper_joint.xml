@@ -86,7 +86,7 @@
   </asset>
 
   <custom>
-    <numeric name="gripper_r_jaw_range" data="-0.56898 0.16598"/>
+    <numeric name="gripper_r_jaw_range" data="-0.75000 0.16598"/>
   </custom>
 
 
@@ -312,7 +312,7 @@
 
               <body name="arm_r_link5" pos="-0.041004 0 -0.1489">
                 <inertial pos="-2.62962e-05 -0.0187957 -0.0983871" quat="0.546043 0.837751 0.00318354 -0.000761107" mass="1.34419" diaginertia="0.00169762 0.00156986 0.00116911"/>
-                <joint name="arm_r_joint5" class="robot" pos="0 0 0" axis="0 0 1" range="-1.57 1.57"/>
+                <joint name="arm_r_joint5" class="robot" pos="0 0 0" axis="0 0 1" range="-2.0 2.0"/>
                 <geom type="mesh" rgba="0.2 0.2 0.2 1" mesh="arm_r_link5" contype="0" conaffinity="0"/>
                 <geom group="3" type="capsule" size="0.05 0.035" pos="0.0 -0.0125 -0.105" quat="0.707107 0.707107 0 0"
                       rgba="0.3 0.3 0.8 0.3" contype="64" conaffinity="303"/>
@@ -375,11 +375,11 @@
                          through camera_r_joint * camera_r_link_joint into this
                          body's frame. Rigidly welded (no joint) so its mass
                          folds into arm_r_link7's composite dynamics. -->
-                    <!-- smtm: slanted mount = old pose moved by the holder delta (exactly 45 deg about link7 y);
-                         2026-11-27 extender flipped (wide end on CBASE, narrow end to the D405): +(3.852, -0.016, 9.194) mm, no rotation -->
-                    <body name="camera_r_link" pos="0.106251 -0.000017 -0.107109" quat="0.238971 -0.238915 0.665488 0.665536">
-                      <!-- render camera: looks along camera_r_link +x, image up = +z -->
-                      <camera name="wrist_cam_r" xyaxes="0 -1 0 0 0 1" fovy="58"/>
+                    <!-- smtm: slanted mount; calibrated to the real D405 colour camera (assets/ffw_bg2/camera_r_final_v3.json, 2026-11-27 fit).
+                         CAD mount was pos="0.106251 -0.000017 -0.107109" quat="0.238971 -0.238915 0.665488 0.665536" -->
+                    <body name="camera_r_link" pos="0.106099 0.000044 -0.108111" quat="0.242067 -0.245514 0.671832 0.655567">
+                      <!-- render camera: looks along camera_r_link +x, image up = +z; fovy from the real K (640x480, mean f 392.52) -->
+                      <camera name="wrist_cam_r" xyaxes="0 -1 0 0 0 1" fovy="62.886"/>
                       <inertial pos="-0.0076103 -0.0093836 -0.0000019" mass="0.060000" fullinertia="1.677717e-05 1.100143e-05 1.099244e-05 -1.661302e-08 -2.336561e-08 6.284367e-10"/>
                     </body>
 
@@ -390,7 +390,8 @@
                       <inertial pos="0.0158580 0.0009924 -0.1374711" mass="0.022742" fullinertia="1.476820e-05 8.223344e-06 1.868886e-05 1.862533e-07 2.607190e-06 -6.287027e-08"/>
                       <!-- IK model: no jaw joint (QP sized off nv); the teleop viewer swings this body about this site -->
                       <site name="gripper_r_hinge_site" type="sphere" size="0.004" pos="0.0060662 -0.0245411 -0.13275" zaxis="-0.003387 0.999994 -0.000015" rgba="1 1 0 0.6"/>
-                      <geom name="r_grip_top_visual" type="mesh" rgba="0.95 0.95 0.95 1" mesh="arm_r_gripper_top_smtm" contype="0" conaffinity="0"/>
+                      <!-- visual mesh shifted -1.308 mm along the hinge axis (jaw_boot.json real-footage fit); collision, joint, inertia unchanged -->
+                      <geom name="r_grip_top_visual" pos="0.0000044 -0.0013080 0.0000000" type="mesh" rgba="0.95 0.95 0.95 1" mesh="arm_r_gripper_top_smtm" contype="0" conaffinity="0"/>
                       <!-- top-jaw collision shapes from smtm_collision.json (body frame = link7 frame at jaw angle 0) -->
                       <geom group="3" name="r_grip_top_flat" type="box" size="0.01754 0.02599 0.00281" pos="0.03835 0.00011 -0.14716" quat="0.9598053 0 0.2806667 0" rgba="0.8 0.3 0.3 0.3" contype="64" conaffinity="303"/>
                       <geom group="3" name="r_pad_top" type="box" size="0.00660 0.02020 0.00200" pos="0.04510 0.00000 -0.15520" quat="0.9598053 0 0.2806667 0" rgba="0.95 0.95 0.95 0.4" contype="64" conaffinity="303"/>
@@ -425,7 +426,7 @@
     <position name="2RA_actuator_arm_r_joint2" joint="arm_r_joint2" class="robot" ctrlrange="-3.14 0.0"/>
     <position name="3RA_actuator_arm_r_joint3" joint="arm_r_joint3" class="robot" ctrlrange="-1.57 1.57"/>
     <position name="4RA_actuator_arm_r_joint4" joint="arm_r_joint4" class="robot" ctrlrange="-2.61 1.047"/>
-    <position name="5RA_actuator_arm_r_joint5" joint="arm_r_joint5" class="robot" ctrlrange="-1.57 1.57"/>
+    <position name="5RA_actuator_arm_r_joint5" joint="arm_r_joint5" class="robot" ctrlrange="-2.0 2.0"/>
     <position name="6RA_actuator_arm_r_joint6" joint="arm_r_joint6" class="robot" ctrlrange="-1.57 1.57"/>
     <position name="7RA_actuator_arm_r_joint7" joint="arm_r_joint7" class="robot" ctrlrange="-1.046 1.046"/>
 

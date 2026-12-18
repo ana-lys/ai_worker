@@ -11,6 +11,10 @@ geometry_msgs/Pose right_target
 bool skip_goal_constraints
 # 0 = node default (param max_iterations).
 int32 max_iterations
+# Optional seed: joints named here replace the live /joint_states values (by name) before solving,
+# e.g. to chain a path check (each sample seeded from the previous solution). Empty = live seed.
+# With every robot joint given, /joint_states is not needed at all (offline checks / self-test).
+sensor_msgs/JointState seed
 ---
 # true when the solver converged within tolerance.
 bool success

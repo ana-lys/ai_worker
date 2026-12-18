@@ -42,6 +42,9 @@ inline CollisionCostConfig teleopCollisionConfig() {
   // Left fingers may come much closer to right fingers than the global
   // d_safe allows (bimanual hand-overs / close grasps).
   col.pair_margins = {{"gripper_l_", "gripper_r_", 0.01}};
+  // Keep-out boxes (smtm_zones) are real fixtures under the female row: keep >= 10 mm from them, no more — the
+  // 50 mm global margin kept the gripper off the seat once the box sat 3 cm under the female (2026-12-15).
+  col.zone_margin = 0.01;
   col.weight_scale = 0.025;
   // Arm fold: exponential barrier far out (0.5% of base weight at the live
   // working pose d ~0.25, ~14% at 0.35, full at 0.41, x3.8 at 0.45), fully

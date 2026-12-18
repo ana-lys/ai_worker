@@ -39,6 +39,8 @@
 #include "ffw_collision_checker/msg/goal_constraints.hpp"
 #include "ffw_collision_checker/msg/solver_live_state.hpp"
 #include "ffw_collision_checker/srv/solve_ee_pose.hpp"
+#include "smtm_zones.hpp"
+#include "joint_range_override.hpp"
 
 using ffw_collision_checker::msg::GoalConstraints;
 using ffw_collision_checker::msg::SolverLiveState;
@@ -167,7 +169,13 @@ public:
     declare_parameter<double>("nullspace_weight_scale", 1.0);
     declare_parameter<double>("inertia_weight_scale", 1.0);
     declare_parameter<double>("step_size", 0.0);   // > 0 overrides teleopSolverConfig's step_size
+    // > 0 overrides teleopSolverConfig's tolerance (5 mm); match the primary's ik_tolerance (smtm: 0.0001 m)
+    declare_parameter<double>("tolerance", 0.0);
     declare_parameter<double>("ori_weight_scale", 1.0);
+    // same joint-limit room as the IK node (ffw_ik_solver_teleop limit_room_*), so its predictions match the arm
+    declare_parameter<double>("limit_room_weight", 0.2);
+    declare_parameter<double>("limit_room_band", 0.35);
+    declare_parameter<double>("limit_room_step", 0.003);
 
     // Same MuJoCo model as the primary (see ffw_ik_solver_teleop main()).
     const std::string xml_path =
@@ -180,6 +188,11 @@ public:
     left_site_ = mj_name2id(m_, mjOBJ_SITE, "left_gripper_site");
     right_site_ = mj_name2id(m_, mjOBJ_SITE, "right_gripper_site");
     obstacle_body_ = mj_name2id(m_, mjOBJ_BODY, "dynamic_obstacle");
+    zone_geoms_ = smtm_zones::zoneGeoms(m_);
+    // joint range overrides: the same string as the IK node's (else the shadow judges other limits)
+    for (const auto &s : ffw_ik::applyJointRangeOverride(
+             m_, declare_parameter<std::string>("joint_range_override", "")))
+      RCLCPP_WARN(get_logger(), "[joint range] %s", s.c_str());
 
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
@@ -256,13 +269,17 @@ private:
       res.message = "Nothing to solve: set solve_left and/or solve_right";
       return;
     }
-    if (!seen) {
+    for (size_t i = 0; i < req.seed.name.size() && i < req.seed.position.size(); ++i)
+      joints[req.seed.name[i]] = req.seed.position[i];
+    const bool full_seed = !req.seed.name.empty();  // caller-supplied seed: live joints only fill the gaps
+    if (!seen && !full_seed) {
       res.success = false;
       res.message = "No /joint_states received yet";
       return;
     }
-    const double age = (now() - last_js).seconds();
-    if (age > joint_state_timeout_s_) {
+    // (last_js is only a valid ROS-clock time once a /joint_states arrived: subtracting it before throws)
+    const double age = seen ? (now() - last_js).seconds() : 0.0;
+    if (seen && !full_seed && age > joint_state_timeout_s_) {
       res.success = false;
       res.message = "/joint_states is stale (" + std::to_string(age) + " s old)";
       return;
@@ -288,10 +305,19 @@ private:
       d_->mocap_quat[4 * mid + 2] = q.y();
       d_->mocap_quat[4 * mid + 3] = q.z();
     }
+    // the primary's keep-out zones (placed from the live female row), so this solve avoids them the same way
+    {
+      std::vector<double> zb;
+      if (live) zb.assign(live->zone_boxes.begin(), live->zone_boxes.end());
+      smtm_zones::applyZones(m_, zone_geoms_, zb);
+    }
     mj_fwdPosition(m_, d_);
 
     // Primary's live settings.
     ffw_ik::SolverConfig cfg = ffw_ik::teleopSolverConfig();
+    // no per-step [IK DEBUG] prints: the executor's lock check asks this solver from far-off seeds, where every
+    // step is a "HUGE JUMP" — printing them made each unreachable solve take seconds (12:11 run)
+    cfg.debug_prints = false;
     ffw_ik::CollisionCostConfig col = ffw_ik::teleopCollisionConfig();
     restarts_ = get_parameter("restarts").as_int();
     restart_spread_rad_ = get_parameter("restart_spread_rad").as_double();
@@ -299,6 +325,10 @@ private:
     cfg.nullspace_weight *= get_parameter("nullspace_weight_scale").as_double();
     cfg.inertia_weight *= get_parameter("inertia_weight_scale").as_double();
     if (get_parameter("step_size").as_double() > 0.0) cfg.step_size = get_parameter("step_size").as_double();
+    if (get_parameter("tolerance").as_double() > 0.0) cfg.tolerance = get_parameter("tolerance").as_double();
+    cfg.limit_room_weight = get_parameter("limit_room_weight").as_double();
+    cfg.limit_room_band = get_parameter("limit_room_band").as_double();
+    cfg.limit_room_step = get_parameter("limit_room_step").as_double();
     cfg.ori_weight *= get_parameter("ori_weight_scale").as_double();
     col.collision_margin *= collision_scale_;
     for (auto &pm : col.pair_margins) pm.margin *= collision_scale_;
@@ -503,6 +533,7 @@ private:
   bool joint_state_seen_ = false;
   std::optional<geometry_msgs::msg::Pose> obstacle_pose_;
   std::optional<SolverLiveState> live_state_;
+  std::vector<int> zone_geoms_;
   std::map<std::string, GoalConstraints> goal_constraints_;
 
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;

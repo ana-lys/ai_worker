@@ -15,12 +15,16 @@
 #include "teleop_solver_config.hpp"
 #include "auto_unstick.hpp"
 #include "unstick_planner.hpp"
+#include "posture_guard.hpp"
+#include "smtm_parts_live.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <iomanip>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <deque>
 #include <iostream>
 #include <limits>
@@ -33,6 +37,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include <Eigen/Dense>
 #include <GLFW/glfw3.h>
+#include <nlohmann/json.hpp>
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <mujoco/mujoco.h>
@@ -42,10 +47,14 @@
 #include "std_msgs/msg/empty.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/float32.hpp"
+#include "std_msgs/msg/float64.hpp"
 #include "std_msgs/msg/float64_multi_array.hpp"
 #include "ffw_spacemouse_msgs/msg/left_control_override.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "ffw_collision_checker/srv/toggle_joint_group.hpp"
+#include "ffw_collision_checker/srv/fold_plan.hpp"
+#include "smtm_zones.hpp"
+#include "joint_range_override.hpp"
 #include "ffw_collision_checker/srv/save_load_pose.hpp"
 #include "ffw_collision_checker/msg/collision_debug.hpp"
 #include "ffw_collision_checker/msg/solver_live_state.hpp"
@@ -55,6 +64,7 @@
 #include <functional>
 #include <fstream>
 #include <map>
+#include <set>
 #include <trajectory_msgs/msg/joint_trajectory_point.hpp>
 
 // ============================================================
@@ -90,11 +100,19 @@ inline void moveCamera(const mjModel *m, int a, mjtNum dx, mjtNum dy, mjvScene *
 class SimpleViewer {
 public:
   explicit SimpleViewer(mjModel *model) : m_(model) {
+    // FFW_IK_HEADLESS=1: no window at all (sims / batch tests); the node runs exactly the same otherwise
+    if (const char *h = std::getenv("FFW_IK_HEADLESS"); h && std::string(h) == "1") {
+      headless_ = true;
+      std::cerr << "[Viewer] headless (FFW_IK_HEADLESS=1)\n";
+      return;
+    }
     if (!glfwInit()) {
       std::cerr << "[Viewer] GLFW init failed.\n";
       return;
     }
 
+    // Do not steal keyboard focus away from the terminal / other windows upon launch
+    glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
     window_ = glfwCreateWindow(1200, 900, "FFW IK Test", nullptr, nullptr);
     if (!window_) {
       std::cerr << "[Viewer] Window creation failed.\n";
@@ -141,15 +159,77 @@ public:
     glfwSetScrollCallback(window_, [](GLFWwindow *w, double, double dy) {
       static_cast<SimpleViewer *>(glfwGetWindowUserPointer(w))->onScroll(dy);
     });
-    glfwSetKeyCallback(window_, [](GLFWwindow *w, int key, int, int act, int) {
+    glfwSetKeyCallback(window_, [](GLFWwindow *w, int key, int, int act, int mods) {
+      // Never swallow Ctrl / Alt / Super shortcuts (e.g. Ctrl+C, Alt+Tab, Super window switching)
+      if (mods & (GLFW_MOD_CONTROL | GLFW_MOD_ALT | GLFW_MOD_SUPER)) return;
       auto *v = static_cast<SimpleViewer *>(glfwGetWindowUserPointer(w));
       if (act == GLFW_PRESS && key == GLFW_KEY_ESCAPE && v->menu_open_) {
         v->menu_open_ = false;
         return;
       }
+      // SMTM connector mode: 1..6 = bottom views on female F1..F6 (cameras fixed in that part's frame), 0 = free camera
+      if (act == GLFW_PRESS && key >= GLFW_KEY_0 && key <= GLFW_KEY_9 && !v->female_bodies_.empty()) {
+        const int i = key - GLFW_KEY_1;  // key 0 -> -1 = free camera
+        if (key == GLFW_KEY_0) {
+          v->follow_ = -1;
+        } else if (i < static_cast<int>(v->female_bodies_.size())) {
+          v->follow_ = i;
+          v->sendMpcCmd("{\"cmd\":\"select\",\"fi\":" + std::to_string(i) + "}");
+        }
+        return;
+      }
+      // "S" = the Save views button
+      if (act == GLFW_PRESS && key == GLFW_KEY_S && !v->female_bodies_.empty()) {
+        v->saveSplitConfig();
+        return;
+      }
+      // SMTM MPC hotkeys (only in SMTM mode when female parts are loaded)
+      if (act == GLFW_PRESS && !v->female_bodies_.empty()) {
+        if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) {
+          v->sendMpcCmd("{\"cmd\":\"enter\"}");
+          return;
+        }
+        if (key == GLFW_KEY_SPACE) {
+          v->sendMpcCmd("{\"cmd\":\"pause\"}");
+          return;
+        }
+        if (key == GLFW_KEY_END) {
+          v->sendMpcCmd("{\"cmd\":\"stop\"}");
+          return;
+        }
+        if (key == GLFW_KEY_HOME) {
+          v->sendMpcCmd("{\"cmd\":\"backoff\"}");
+          return;
+        }
+        if (key == GLFW_KEY_INSERT) {
+          v->sendMpcCmd("{\"cmd\":\"mode\"}");
+          return;
+        }
+        if (key == GLFW_KEY_UP) {
+          v->sendMpcCmd("{\"cmd\":\"speed\",\"delta\":0.25}");
+          return;
+        }
+        if (key == GLFW_KEY_DOWN) {
+          v->sendMpcCmd("{\"cmd\":\"speed\",\"delta\":-0.25}");
+          return;
+        }
+        if (key == GLFW_KEY_R) {
+          v->sendMpcCmd("{\"cmd\":\"reset\"}");
+          return;
+        }
+        if (key == GLFW_KEY_T) {
+          v->sendMpcCmd("{\"cmd\":\"task\"}");
+          return;
+        }
+        if (key == GLFW_KEY_Q) {
+          v->sendMpcCmd("{\"cmd\":\"seq\"}");
+          return;
+        }
+      }
       if (act == GLFW_PRESS && key == GLFW_KEY_BACKSPACE) {
         v->cam_ = v->cam_home_;
         v->cam_top_ = v->cam_top_home_;
+        v->resetSplitCams();
       }
     });
 
@@ -213,8 +293,83 @@ public:
     }
   }
 
+  // selected female: tint its body + latch (yellow = selected, orange = locked, green = running) and an arrow above it
+  std::vector<std::vector<int>> fem_geom_ids_;
+  std::vector<float> fem_base_rgba_;
+  void highlightFemale(mjData *d) {
+    if (fem_geom_ids_.empty() && !female_bodies_.empty()) {
+      fem_base_rgba_.assign(m_->geom_rgba, m_->geom_rgba + 4 * m_->ngeom);
+      for (size_t i = 0; i < female_bodies_.size(); ++i) {
+        std::vector<int> gs;
+        const std::string latch = "live_F" + std::to_string(i + 1) + "_latch";
+        const int lb = mj_name2id(m_, mjOBJ_BODY, latch.c_str());
+        for (int g = 0; g < m_->ngeom; ++g) {
+          const int b = m_->geom_bodyid[g];
+          if (b == female_bodies_[i] || (lb >= 0 && b == lb)) gs.push_back(g);
+        }
+        fem_geom_ids_.push_back(gs);
+      }
+    }
+    for (size_t i = 0; i < fem_geom_ids_.size(); ++i)
+      for (int g : fem_geom_ids_[i])
+        for (int c = 0; c < 4; ++c) m_->geom_rgba[4 * g + c] = fem_base_rgba_[4 * g + c];
+    // the selected female keeps its real colours (black body, silver latch); only the green box + arrow mark it
+    (void)d;
+  }
+
+  void drawFemaleMarker(mjData *d) {
+    if (!mpc_.valid || mpc_.sel < 0 || mpc_.sel >= static_cast<int>(female_bodies_.size())) return;
+    const mjtNum *fp = d->xpos + 3 * female_bodies_[mpc_.sel];
+    if (fp[2] < -5 || scn_.ngeom >= scn_.maxgeom) return;  // parked (not detected)
+    // silhouette: a translucent green shell around the female + latch (its bounding box in the female's frame,
+    // 3 mm bigger); stronger when locked / running
+    const float alpha = mpc_.state == "RUN" ? 0.11f : (mpc_.locked ? 0.085f : 0.06f);  // quarter of the first opacity
+    const float col[4] = {0.15f, 1.0f, 0.25f, alpha};
+    const int fb = female_bodies_[mpc_.sel];
+    const mjtNum *R = d->xmat + 9 * fb;  // female frame (world <- body), row-major
+    mjtNum lo[3] = {1e9, 1e9, 1e9}, hi[3] = {-1e9, -1e9, -1e9};
+    if (mpc_.sel < static_cast<int>(fem_geom_ids_.size())) {
+      for (int gi : fem_geom_ids_[mpc_.sel]) {
+        const mjtNum *a = m_->geom_aabb + 6 * gi, *gp = d->geom_xpos + 3 * gi, *gm = d->geom_xmat + 9 * gi;
+        for (int c = 0; c < 8; ++c) {
+          const mjtNum l[3] = {a[0] + ((c & 1) ? a[3] : -a[3]), a[1] + ((c & 2) ? a[4] : -a[4]),
+                               a[2] + ((c & 4) ? a[5] : -a[5])};
+          mjtNum w[3], rel[3];
+          for (int r = 0; r < 3; ++r) w[r] = gp[r] + gm[3 * r] * l[0] + gm[3 * r + 1] * l[1] + gm[3 * r + 2] * l[2];
+          for (int r = 0; r < 3; ++r) rel[r] = w[r] - fp[r];
+          for (int k = 0; k < 3; ++k) {  // into the female frame: R^T rel
+            const mjtNum v = R[k] * rel[0] + R[3 + k] * rel[1] + R[6 + k] * rel[2];
+            lo[k] = std::min(lo[k], v);
+            hi[k] = std::max(hi[k], v);
+          }
+        }
+      }
+    }
+    if (lo[0] < hi[0] && scn_.ngeom < scn_.maxgeom) {
+      mjtNum cb[3], ch[3], cw[3];
+      for (int k = 0; k < 3; ++k) { cb[k] = 0.5 * (lo[k] + hi[k]); ch[k] = 0.5 * (hi[k] - lo[k]) + 0.003; }
+      for (int r = 0; r < 3; ++r) cw[r] = fp[r] + R[3 * r] * cb[0] + R[3 * r + 1] * cb[1] + R[3 * r + 2] * cb[2];
+      mjtNum mat[9];
+      for (int i = 0; i < 9; ++i) mat[i] = R[i];
+      mjvGeom *gb = &scn_.geoms[scn_.ngeom++];
+      mjv_initGeom(gb, mjGEOM_BOX, ch, cw, mat, col);
+      gb->emission = 0.3f;
+    }
+    if (scn_.ngeom >= scn_.maxgeom) return;
+    // one small red ball beside the female, further +x so it does not sit over it in the bottom camera views
+    // (was a green arrow above it: seen from the cameras it was a big green disk on top of the female)
+    const float bcol[4] = {1.0f, 0.12f, 0.12f, 0.95f};
+    const mjtNum p[3] = {fp[0] + 0.07, fp[1], fp[2] + 0.02};
+    const mjtNum sz[3] = {0.004, 0.004, 0.004}, mat[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    mjvGeom *g = &scn_.geoms[scn_.ngeom++];
+    mjv_initGeom(g, mjGEOM_SPHERE, sz, p, mat, bcol);
+    g->category = mjCAT_DECOR;
+  }
+
   void addCustomGeoms(mjData *d) {
+    drawFemaleMarker(d);
     drawUnstickPaths();
+    drawLaser();
     // 1. (Disabled) Orange skeleton overlay
     // The skeleton is no longer drawn so we can see the solid robot model instead.
 
@@ -232,8 +387,8 @@ public:
         mjv_initGeom(gr, mjGEOM_SPHERE, size, pos_r_, mat, rgba_);
         gr->category = mjCAT_DECOR;
       } else {
-        drawAxes(pose_l_, 0.5f);
-        drawAxes(pose_r_, 0.5f);
+        drawAxes(pose_l_, 0.1f);  // goal: thin, faint
+        drawAxes(pose_r_, 0.1f);
 
         int id_l = mj_name2id(m_, mjOBJ_SITE, "left_gripper_site");
         int id_r = mj_name2id(m_, mjOBJ_SITE, "right_gripper_site");
@@ -250,8 +405,8 @@ public:
               Eigen::Map<const Eigen::Matrix<mjtNum, 3, 3, Eigen::RowMajor>>(
                   d->site_xmat + 9 * id_r)
                   .cast<double>();
-          drawAxes(curr_l, 1.0f);
-          drawAxes(curr_r, 1.0f);
+          drawAxes(curr_l, 0.2f);  // achieved
+          drawAxes(curr_r, 0.2f);
         }
       }
     }
@@ -319,7 +474,127 @@ public:
     return (y < h / 2.0) ? &cam_top_ : &cam_;
   }
 
+  // Bottom half under (x, y): 0 = left third (view A), 1 = middle third (view B), -1 = not draggable (the right
+  // third is the mirror of A, or the cursor is in the top view).
+  int splitIndexAt(double x, double y) const {
+    if (!split_visible_) return -1;
+    int w = 0, h = 0;
+    glfwGetWindowSize(window_, &w, &h);
+    if (y <= h / 2.0) return -1;
+    if (x < w / 3.0) return 0;
+    if (x < 2.0 * w / 3.0) return 1;
+    return -1;  // mirrored third: follows view A
+  }
+
   void setMenuProvider(MenuProvider p) { menu_provider_ = std::move(p); }
+  void setMpcCmdCallback(std::function<void(const std::string &)> cb) { mpc_cmd_cb_ = std::move(cb); }
+  void sendMpcCmd(const std::string &cmd) {
+    if (mpc_cmd_cb_) mpc_cmd_cb_(cmd);
+  }
+  void setMpcStatus(const std::string &json_str, double age_s) {
+    if (json_str.empty() || age_s < 0.0 || age_s > 2.5) {
+      mpc_.valid = false;
+      return;
+    }
+    auto j = nlohmann::json::parse(json_str, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+      mpc_.valid = false;
+      return;
+    }
+    mpc_.valid = true;
+    mpc_.state = j.value("state", "SELECT");
+    mpc_.task = j.value("task", "insert");
+    mpc_.owner = j.value("owner", "SPACEMOUSE");
+    mpc_.live = j.value("live", false);
+    mpc_.mode = j.value("mode", "step");
+    mpc_.speed = j.value("speed", 0.5);
+    mpc_.sel = j.value("sel", 0);
+    // the bottom views follow the executor's female when it changes (a sequence moves on by itself; before, only a
+    // button click moved them).  A female picked by hand stays until the executor's selection changes again.
+    if (mpc_.sel != last_mpc_sel_ && mpc_.sel >= 0 && mpc_.sel < static_cast<int>(female_bodies_.size()))
+      follow_ = mpc_.sel;
+    last_mpc_sel_ = mpc_.sel;
+    mpc_.locked = j.value("locked", false);
+    mpc_.seg_idx = j.value("seg_idx", 0);
+    mpc_.seg_total = j.value("seg_total", 0);
+    mpc_.seg_pct = j.value("seg_pct", 0);
+    mpc_.seg_name = j.value("seg_name", "");
+    mpc_.force_n = j.value("force_n", -1.0);
+    mpc_.f_stop = j.value("f_stop", 60.0);
+    mpc_.preflight = j.value("preflight", "");
+    mpc_.jaw_txt = j.value("jaw_txt", "");
+    mpc_.jaw_mpc = j.value("jaw_mpc", "");
+    mpc_.reason = j.value("reason", "");
+    mpc_.msg = j.value("msg", "");
+    mpc_.can_backoff = j.value("can_backoff", false);
+    mpc_.seq = j.value("seq", std::string());
+    mpc_.seq_len = j.value("seq_len", 0);
+    mpc_.seated = j.value("seated", 0);
+  }
+  bool mpcButtonClick(double cx, double cy) {
+    if (female_bodies_.empty() || menu_open_) return false;
+    double x, y;
+    cursorToFb(cx, cy, x, y);
+    for (const auto &b : mpc_btns_) {
+      if (inRect(b.rect, x, y)) {
+        if (b.select_fi >= 0 && b.select_fi < static_cast<int>(female_bodies_.size())) {
+          follow_ = b.select_fi;
+        }
+        sendMpcCmd(b.cmd);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void tryPickFemale(mjData *d, const mjrRect &vp) {
+    if (!pending_dblclick_ || female_bodies_.empty() || vp.width <= 0 || vp.height <= 0) return;
+    if (!inRect(vp, dbl_fx_, dbl_fy_)) return;
+    pending_dblclick_ = false;
+    const mjtNum aspect = static_cast<mjtNum>(vp.width) / static_cast<mjtNum>(vp.height);
+    const mjtNum relx = static_cast<mjtNum>(dbl_fx_ - vp.left) / static_cast<mjtNum>(vp.width);
+    const mjtNum rely = static_cast<mjtNum>(dbl_fy_ - vp.bottom) / static_cast<mjtNum>(vp.height);
+    mjtNum selpnt[3] = {0, 0, 0};
+    int geomid = -1, flexid = -1, skinid = -1;
+    int body = mjv_select(m_, d, &opt_, aspect, relx, rely, &scn_, selpnt, &geomid, &flexid, &skinid);
+    int picked = -1;
+    if (body > 0) {
+      // 1) Direct or ancestor match on live_F<i>_base or live_F<i>_latch
+      for (int b = body; b > 0 && picked < 0; b = m_->body_parentid[b]) {
+        for (int i = 0; i < static_cast<int>(female_bodies_.size()); ++i) {
+          if (b == female_bodies_[i]) {
+            picked = i;
+            break;
+          }
+        }
+        if (picked < 0) {
+          const char *bn = mj_id2name(m_, mjOBJ_BODY, b);
+          if (bn && std::strncmp(bn, "live_F", 6) == 0 && bn[6] >= '1' && bn[6] <= '9') {
+            int idx = bn[6] - '1';
+            if (idx >= 0 && idx < static_cast<int>(female_bodies_.size())) picked = idx;
+          }
+        }
+      }
+      // 2) Proximity fallback: nearest detected female within 45 mm of clicked 3D point
+      if (picked < 0) {
+        double best_d = 0.045;
+        for (int i = 0; i < static_cast<int>(female_bodies_.size()); ++i) {
+          const mjtNum *fp = d->xpos + 3 * female_bodies_[i];
+          if (fp[2] <= -5.0) continue;
+          const double dd = std::hypot(selpnt[0] - fp[0], std::hypot(selpnt[1] - fp[1], selpnt[2] - fp[2]));
+          if (dd < best_d) {
+            best_d = dd;
+            picked = i;
+          }
+        }
+      }
+    }
+    if (picked >= 0) {
+      follow_ = picked;
+      sendMpcCmd("{\"cmd\":\"select\",\"fi\":" + std::to_string(picked) + "}");
+      setViewStatus("Selected female F" + std::to_string(picked + 1));
+    }
+  }
   // auto-unstick display, per arm (0 = left, 1 = right): planned gripper path + a horizontal gauge at the bottom
   // (stuck timer 0..2 s with the 1.0 s search mark, or plan progress while playing) with its status line.
   void setUnstickPath(int a, std::vector<Eigen::Vector3d> p) { unstick_[a].path = std::move(p); }
@@ -371,25 +646,48 @@ public:
     if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
       double cx, cy;
       glfwGetCursorPos(window_, &cx, &cy);
-      if (menuClick(cx, cy)) {
+      if (saveButtonClick(cx, cy) || mpcButtonClick(cx, cy) || menuClick(cx, cy)) {
         btn_left_ = btn_right_ = btn_middle_ = false;
         drag_cam_ = nullptr;
+        drag_split_ = -1;
+        last_click_t_ = 0.0;
         return;
+      }
+      // Double-click detection in 3D view -> pick female F1..F6
+      if (!female_bodies_.empty()) {
+        const double now = glfwGetTime();
+        if (now - last_click_t_ < 0.35 && std::hypot(cx - last_click_x_, cy - last_click_y_) < 10.0) {
+          cursorToFb(cx, cy, dbl_fx_, dbl_fy_);
+          pending_dblclick_ = true;
+          last_click_t_ = 0.0;
+        } else {
+          last_click_t_ = now;
+          last_click_x_ = cx;
+          last_click_y_ = cy;
+        }
       }
     }
     btn_left_ = glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
     btn_right_ = glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
     btn_middle_ = glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
     glfwGetCursorPos(window_, &last_x_, &last_y_);
-    if (btn_left_ || btn_right_ || btn_middle_)
-      drag_cam_ = camAt(last_y_);  // keep the view under the press for the whole drag
+    if (btn_left_ || btn_right_ || btn_middle_) {
+      drag_split_ = splitIndexAt(last_x_, last_y_);  // keep the half under the press for the whole drag
+      drag_cam_ = drag_split_ < 0 ? camAt(last_y_) : nullptr;
+    }
   }
 
   void onCursor(double x, double y) {
     double dx = x - last_x_, dy = y - last_y_;
     last_x_ = x;
     last_y_ = y;
-    if (!(btn_left_ || btn_right_ || btn_middle_) || !drag_cam_)
+    if (!(btn_left_ || btn_right_ || btn_middle_))
+      return;
+    if (drag_split_ >= 0) {  // bottom half: the split camera is relative to the selected female
+      dragSplitCamera(dx, dy);
+      return;
+    }
+    if (!drag_cam_)
       return;
     int w = 0, h = 0;
     glfwGetWindowSize(window_, &w, &h);
@@ -409,6 +707,18 @@ public:
   void onScroll(double dy) {
     double x = 0, y = 0;
     glfwGetCursorPos(window_, &x, &y);
+    const int k = splitIndexAt(x, y);
+    if (k >= 0) {  // zoom / (shift) field of view of that bottom third
+      const bool shift = glfwGetKey(window_, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                         glfwGetKey(window_, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+      SplitCam &c = split_cam_[k];
+      if (shift) c.fovy = std::clamp(c.fovy * std::exp(0.09 * dy), 5.0, 150.0);
+      else c.dist = std::clamp(c.dist * std::exp(-0.12 * dy), 0.01, 20.0);
+      return;
+    }
+    int w = 0, h = 0;
+    glfwGetWindowSize(window_, &w, &h);
+    if (split_visible_ && y > h / 2.0) return;  // over the mirrored third: not adjustable
     moveCamera(m_, mjMOUSE_ZOOM, 0, -0.05 * dy, &scn_, camAt(y));
   }
 
@@ -427,14 +737,59 @@ public:
     mjrRect vp_bot = {0, 0, vp_full.width, h_half};
 
     // --- Render Top View ---
+    highlightFemale(d);
     mjv_updateScene(m_, d, &opt_, nullptr, &cam_top_, mjCAT_ALL, &scn_);
+    tryPickFemale(d, vp_top);
     addCustomGeoms(d);
     mjr_render(vp_top, &scn_, &con_);
 
-    // --- Render Bottom View ---
-    mjv_updateScene(m_, d, &opt_, nullptr, &cam_, mjCAT_ALL, &scn_);
-    addCustomGeoms(d);
-    mjr_render(vp_bot, &scn_, &con_);
+    // --- Render Bottom View --- (SMTM mode: 3-way split of the chosen female while it is detected: left = view A,
+    // middle = view B, right = view A mirrored across the female's y = 0 plane; else the free camera full width)
+    int fb = -1;
+    if (follow_ >= 0 && follow_ < static_cast<int>(female_bodies_.size()) && d->xpos[3 * female_bodies_[follow_] + 2] > -5)
+      fb = female_bodies_[follow_];  // parked (not detected) parts sit at z = -10
+    split_visible_ = fb >= 0 && !female_views_.empty();
+    if (fb >= 0) {
+      updateSplitCameras();  // operator-adjusted, relative to the selected female (fixed cameras in its body)
+      mj_camlight(m_, d);
+      const int w3 = vp_bot.width / 3;
+      const mjrRect thirds[3] = {{0, 0, w3, vp_bot.height},
+                                 {w3, 0, w3, vp_bot.height},
+                                 {2 * w3, 0, vp_bot.width - 2 * w3, vp_bot.height}};
+      for (int k = 0; k < 3; ++k) {
+        mjvCamera c;
+        mjv_defaultCamera(&c);
+        c.type = mjCAMERA_FIXED;
+        c.fixedcamid = female_views_[follow_][k] >= 0 ? female_views_[follow_][k] : female_views_[follow_][0];
+        mjv_updateScene(m_, d, &opt_, nullptr, &c, mjCAT_ALL, &scn_);
+        tryPickFemale(d, thirds[k]);
+        addCustomGeoms(d);
+        mjr_render(thirds[k], &scn_, &con_);
+        char lbl[96];
+        if (k < 2) {
+          std::snprintf(lbl, sizeof(lbl), "F%d %c az %.0f el %.0f d %.3f fov %.0f", follow_ + 1,
+                        k == 0 ? 'A' : 'B', split_cam_[k].az_deg, split_cam_[k].el_deg, split_cam_[k].dist,
+                        split_cam_[k].fovy);
+        } else {
+          std::snprintf(lbl, sizeof(lbl), "F%d A mirrored (other side)", follow_ + 1);
+        }
+        mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, thirds[k], lbl, nullptr, &con_);
+      }
+      char lbl[192];
+      std::snprintf(lbl, sizeof(lbl), "bottom:  drag rotate   right drag pan   wheel zoom   shift+wheel fov   "
+                                      "|   1-6 female   0 free   S save   Backspace reset");
+      mjr_overlay(mjFONT_NORMAL, mjGRID_BOTTOMLEFT, vp_top, lbl, nullptr, &con_);
+    } else {
+      mjv_updateScene(m_, d, &opt_, nullptr, &cam_, mjCAT_ALL, &scn_);
+      tryPickFemale(d, vp_bot);
+      addCustomGeoms(d);
+      mjr_render(vp_bot, &scn_, &con_);
+      if (follow_ >= 0) {
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "female F%d not detected  (1-6, 0 = free)", follow_ + 1);
+        mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, vp_bot, lbl, nullptr, &con_);
+      }
+    }
 
     // --- Overlay EE Positions ---
     int id_l = mj_name2id(m_, mjOBJ_SITE, "left_gripper_site");
@@ -505,12 +860,28 @@ public:
   void drawMenu(const mjrRect &vp) {
     if (!menu_provider_) return;
     const int rowh = con_.charHeight + 12;
-    const int width = std::min(vp.width - 20, 34 * con_.charHeight / 2 + 40);
-    const int left = (vp.width - width) / 2;
+    const bool show_save = !female_bodies_.empty();
+    const int sw = show_save ? std::min(vp.width / 3, 12 * con_.charHeight / 2 + 30) : 0;
+    int width = std::min(vp.width - 20, 34 * con_.charHeight / 2 + 40);
+    if (show_save) width = std::min(width, std::max(120, vp.width - 20 - sw - 10));
+    const int total = width + (show_save ? 10 + sw : 0);
+    const int left = std::max(8, (vp.width - total) / 2);
     int top = vp.height - 8;  // pixels from the bottom edge
     menu_button_rect_ = {left, top - rowh, width, rowh};
     mjr_label(menu_button_rect_, mjFONT_NORMAL, menu_open_ ? "IK menu  ^" : "IK menu  v",
               0.12f, 0.16f, 0.22f, 0.92f, 1.f, 1.f, 1.f, &con_);
+    // SMTM mode: "Save views" button next to the menu — writes the top + bottom cameras (JSON) so they are loaded
+    // again at the next start. It flashes green for a moment after a successful save.
+    save_button_rect_ = {0, 0, 0, 0};
+    const bool saved_flash = glfwGetTime() < save_flash_until_;
+    if (show_save) {
+      save_button_rect_ = {left + width + 10, top - rowh, sw, rowh};
+      if (saved_flash)
+        mjr_label(save_button_rect_, mjFONT_NORMAL, "Saved!", 0.10f, 0.45f, 0.20f, 0.95f, 1.f, 1.f, 1.f, &con_);
+      else
+        mjr_label(save_button_rect_, mjFONT_NORMAL, "Save views  (S)", 0.14f, 0.26f, 0.34f, 0.92f, 1.f, 1.f, 1.f,
+                  &con_);
+    }
     top -= rowh + 2;
     menu_rects_.clear();
     menu_items_.clear();
@@ -530,6 +901,220 @@ public:
     if (!menu_status_.empty() && glfwGetTime() < menu_status_until_) {
       mjrRect r{left, top - rowh, width, rowh};
       mjr_label(r, mjFONT_NORMAL, menu_status_.c_str(), 0.f, 0.f, 0.f, 0.75f, 1.f, 0.9f, 0.4f, &con_);
+      top -= rowh + 2;
+    }
+    // Save / reset confirmation right under the buttons, so it cannot be missed
+    if (show_save && !menu_open_ && !view_status_.empty() && glfwGetTime() < view_status_until_) {
+      const int tw = std::min(640, vp.width - 20);
+      mjrRect r{(vp.width - tw) / 2, std::max(0, vp.height - 8 - 2 * rowh - 10), tw, rowh};
+      mjr_label(r, mjFONT_NORMAL, view_status_.c_str(), 0.02f, 0.10f, 0.04f, 0.92f, 0.65f, 1.f, 0.65f, &con_);
+      top -= rowh + 4;
+    }
+    if (show_save && !menu_open_) {
+      drawMpcBar(vp, top - 4);
+    } else {
+      mpc_btns_.clear();
+    }
+  }
+
+  int textW(const std::string &t) const {
+    int w = 0;
+    for (unsigned char c : t) w += (c < 127) ? con_.charWidth[c] : con_.charWidth[static_cast<int>('?')];
+    return w;
+  }
+
+  // greedy word wrap to max_w pixels; explicit '\n' also breaks lines
+  std::vector<std::string> wrapText(const std::string &txt, int max_w) const {
+    std::vector<std::string> out;
+    const std::string &norm = txt;
+    size_t a = 0;
+    while (a <= norm.size()) {
+      size_t b = norm.find('\n', a);
+      std::string para = norm.substr(a, b == std::string::npos ? std::string::npos : b - a);
+      std::string line, word;
+      auto flush_word = [&]() {
+        if (word.empty()) return;
+        std::string cand = line.empty() ? word : line + " " + word;
+        if (!line.empty() && textW(cand) > max_w) { out.push_back(line); line = word; }
+        else line = cand;
+        word.clear();
+      };
+      for (char c : para) { if (c == ' ') flush_word(); else word += c; }
+      flush_word();
+      if (!line.empty()) out.push_back(line);
+      if (b == std::string::npos) break;
+      a = b + 1;
+    }
+    return out;
+  }
+
+  void drawMpcBar(const mjrRect &vp, int top_y) {
+    mpc_btns_.clear();
+    const int rowh = con_.charHeight + 4;
+    const int bw = std::min(vp.width - 24, 760);
+    const int x0 = std::max(12, (vp.width - bw) / 2);
+    int y = top_y;
+    if (!mpc_.valid) {
+      mjrRect r{x0, y - rowh, bw, rowh};
+      mjr_label(r, mjFONT_NORMAL, "SMTM MPC: waiting for service (/smtm_mpc/status)...",
+                0.14f, 0.14f, 0.16f, 0.80f, 0.75f, 0.75f, 0.75f, &con_);
+      return;
+    }
+    char fstr[32];
+    if (mpc_.force_n >= 0.0) snprintf(fstr, sizeof(fstr), "%.1f/%.0fN", mpc_.force_n, mpc_.f_stop);
+    else snprintf(fstr, sizeof(fstr), "n/a/%.0fN", mpc_.f_stop);
+
+    float br = 0.12f, bg = 0.22f, bb = 0.36f;
+    char hdr[256];
+    const char *tag = mpc_.live ? "" : " [DRY]";
+    const char *tsk = (mpc_.task == "remove") ? "REMOVE" : "INSERT";
+    if (mpc_.state == "RUN") {
+      if (mpc_.task == "remove") { br = 0.44f; bg = 0.14f; bb = 0.48f; }
+      else { br = 0.08f; bg = 0.48f; bb = 0.18f; }
+      snprintf(hdr, sizeof(hdr), "MPC %s%s F%d  %s x%.2f  F=%s\n%s %d%%",
+               tsk, tag, mpc_.sel + 1, mpc_.mode == "auto" ? "AUTO" : "STEP", mpc_.speed, fstr,
+               mpc_.seg_name.c_str(), mpc_.seg_pct);
+    } else if (mpc_.state == "WAIT") {
+      br = 0.10f; bg = 0.36f; bb = 0.44f;
+      snprintf(hdr, sizeof(hdr), "SpaceMouse  F%d %s LOCKED%s  F=%s\nNext: %s",
+               mpc_.sel + 1, tsk, tag, fstr, mpc_.seg_name.c_str());
+    } else if (mpc_.state == "PAUSED") {
+      br = 0.52f; bg = 0.34f; bb = 0.06f;
+      snprintf(hdr, sizeof(hdr), "SpaceMouse  F%d %s PAUSED  F=%s\nSpace = resume",
+               mpc_.sel + 1, tsk, fstr);
+    } else if (mpc_.state == "STOPPED") {
+      br = 0.56f; bg = 0.10f; bb = 0.10f;
+      snprintf(hdr, sizeof(hdr), "SpaceMouse  HALTED  F=%s\n%s",
+               fstr, mpc_.reason.empty() ? "stopped" : mpc_.reason.c_str());
+    } else if (mpc_.state == "DONE") {
+      br = 0.08f; bg = 0.40f; bb = 0.32f;
+      snprintf(hdr, sizeof(hdr), "SpaceMouse  F%d %s DONE  F=%s",
+               mpc_.sel + 1, tsk, fstr);
+    } else {
+      if (mpc_.task == "remove") { br = 0.30f; bg = 0.12f; bb = 0.38f; }
+      snprintf(hdr, sizeof(hdr), "SpaceMouse%s  %s F%d  F=%s\nEnter = lock",
+               tag, tsk, mpc_.sel + 1, fstr);
+    }
+    std::string hdr_s = hdr;
+    if (!mpc_.seq.empty()) hdr_s = mpc_.seq + "  " + hdr_s;
+    else if (mpc_.seated > 0) hdr_s = "male in F" + std::to_string(mpc_.seated) + "  " + hdr_s;
+    const auto hl = wrapText(hdr_s, bw - 16);
+    int hw = 0;
+    for (const auto &ln : hl) hw = std::max(hw, textW(ln));
+    const int hbw = std::min(bw, hw + 2 * con_.charHeight), hx = std::max(12, (vp.width - hbw) / 2);
+    const int hrow = con_.charHeight + 4;
+    for (const auto &ln : hl) {
+      mjrRect rh{hx, y - hrow, hbw, hrow};
+      mjr_label(rh, mjFONT_NORMAL, ln.c_str(), br, bg, bb, 0.92f, 1.f, 1.f, 1.f, &con_);
+      y -= hrow;
+    }
+    y -= 6;
+
+    // Row 2: clickable action buttons (+ quick F1..F6 selector pills)
+    struct BtnSpec { std::string label; std::string cmd; float r, g, b; int w; int select_fi; };
+    std::vector<BtnSpec> specs;
+    const int n_fem = std::min(6, static_cast<int>(female_bodies_.size()));
+    for (int i = 0; i < n_fem; ++i) {
+      const bool sel = (mpc_.sel == i);
+      const float r = sel ? 0.08f : 0.16f;  // selected: green, like the female's silhouette in the view
+      const float g = sel ? (mpc_.locked ? 0.62f : 0.48f) : 0.18f;
+      const float b = sel ? 0.16f : 0.24f;
+      specs.push_back({"F" + std::to_string(i + 1), "{\"cmd\":\"select\",\"fi\":" + std::to_string(i) + "}", r, g, b, 34, i});
+    }
+    const bool is_rem = (mpc_.task == "remove");
+    specs.push_back({is_rem ? "REMOVE (T)" : "INSERT (T)", "{\"cmd\":\"task\"}",
+                     is_rem ? 0.46f : 0.10f, is_rem ? 0.14f : 0.32f, is_rem ? 0.52f : 0.44f, 102, -1});
+    if (mpc_.seq_len > 0) {
+      const bool on = !mpc_.seq.empty();
+      specs.push_back({on ? "SEQ stop (Q)" : "SEQ start (Q)", "{\"cmd\":\"seq\"}",
+                       on ? 0.55f : 0.10f, on ? 0.30f : 0.36f, on ? 0.06f : 0.30f, 110, -1});
+    }
+    specs.push_back({"", "<row>", 0, 0, 0, 0, -1});
+    char pri[64];
+    if (mpc_.state == "RUN") {
+      specs.push_back({"Pause (Space)", "{\"cmd\":\"pause\"}", 0.55f, 0.36f, 0.06f, 124, -1});
+    } else if (mpc_.state == "PAUSED") {
+      specs.push_back({"Resume (Space)", "{\"cmd\":\"pause\"}", 0.10f, 0.48f, 0.20f, 132, -1});
+    } else if (mpc_.state == "WAIT") {
+      snprintf(pri, sizeof(pri), "%s (Enter)", mpc_.mode == "auto" ? "Start Auto" : "Run Step");
+      specs.push_back({pri, "{\"cmd\":\"enter\"}", 0.10f, 0.50f, 0.20f, 138, -1});
+    } else {
+      snprintf(pri, sizeof(pri), "Lock F%d (Enter)", mpc_.sel + 1);
+      specs.push_back({pri, "{\"cmd\":\"enter\"}", 0.12f, 0.34f, 0.48f, 134, -1});
+    }
+    const bool active_mpc = (mpc_.state == "RUN" || mpc_.state == "WAIT" || mpc_.state == "PAUSED");
+    specs.push_back({"STOP (End)", "{\"cmd\":\"stop\"}",
+                     active_mpc ? 0.68f : 0.30f, 0.10f, 0.10f, 96, -1});
+    if (mpc_.can_backoff) {
+      specs.push_back({"Back off (Home)", "{\"cmd\":\"backoff\"}", 0.52f, 0.28f, 0.08f, 132, -1});
+    } else if (mpc_.locked || mpc_.state != "SELECT") {
+      specs.push_back({"Unlock (R)", "{\"cmd\":\"reset\"}", 0.22f, 0.24f, 0.28f, 92, -1});
+    }
+    char mstr[32];
+    snprintf(mstr, sizeof(mstr), "%s (Ins)", mpc_.mode == "auto" ? "AUTO" : "STEP");
+    specs.push_back({"", "<row>", 0, 0, 0, 0, -1});
+    specs.push_back({mstr, "{\"cmd\":\"mode\"}", 0.20f, 0.24f, 0.32f, 92, -1});
+    specs.push_back({"-", "{\"cmd\":\"speed\",\"delta\":-0.25}", 0.18f, 0.20f, 0.26f, 30, -1});
+    char spstr[24];
+    snprintf(spstr, sizeof(spstr), "x%.2f", mpc_.speed);
+    specs.push_back({spstr, "", 0.12f, 0.14f, 0.18f, 50, -1});
+    specs.push_back({"+", "{\"cmd\":\"speed\",\"delta\":0.25}", 0.18f, 0.20f, 0.26f, 30, -1});
+
+    // rows of buttons, each button as wide as its text + padding; a row that still doesn't fit wraps
+    const int gap = 4, pad = con_.charHeight / 2 + 6, bh = rowh + 2;  // compact buttons
+    std::vector<std::vector<BtnSpec>> rows(1);
+    for (auto s : specs) {
+      if (s.cmd == "<row>") { if (!rows.back().empty()) rows.emplace_back(); continue; }
+      s.w = std::max(s.w, textW(s.label) + pad);
+      int roww = -gap;
+      for (const auto &q : rows.back()) roww += q.w + gap;
+      if (!rows.back().empty() && roww + gap + s.w > vp.width - 16) rows.emplace_back();
+      rows.back().push_back(s);
+    }
+    for (const auto &row : rows) {
+      if (row.empty()) continue;
+      int sumw = -gap;
+      for (const auto &s : row) sumw += s.w + gap;
+      int bx = std::max(8, (vp.width - sumw) / 2);
+      for (const auto &s : row) {
+        mjrRect r{bx, y - bh, s.w, bh};
+        mjr_label(r, mjFONT_NORMAL, s.label.c_str(), s.r, s.g, s.b, 0.92f, 1.f, 1.f, 1.f, &con_);
+        if (!s.cmd.empty()) mpc_btns_.push_back({r, s.cmd, s.select_fi});
+        bx += s.w + gap;
+      }
+      y -= bh + 3;
+    }
+
+    // Row 3: detail line (only when jaw MPC, jaw hit, or notable message is present)
+    std::vector<std::string> subs;
+    if (!mpc_.jaw_mpc.empty()) subs.push_back("jaw MPC: " + mpc_.jaw_mpc);
+    if (!mpc_.jaw_txt.empty()) subs.push_back("jaw hit: " + mpc_.jaw_txt);
+    if (!mpc_.msg.empty() && mpc_.state != "RUN") {
+      // split "... — fix ... (details)" messages at the dash / parenthesis onto their own lines
+      std::string m = mpc_.msg;
+      if (textW(m) > bw - 16) {  // long (e.g. FAILSAFE) messages: break at the dash / arrow / last parenthesis
+        for (const std::string sep : {" \xe2\x80\x94 ", " -> "}) {
+          size_t k;
+          while ((k = m.find(sep)) != std::string::npos) m.replace(k, sep.size(), "\n");
+        }
+        size_t k = m.rfind(" (");
+        if (k != std::string::npos && k > 20) m.replace(k, 1, "\n");
+      }
+      subs.push_back(m);
+    }
+    int nlines = 0;
+    for (const auto &sb : subs) {
+      const auto lines = wrapText(sb, bw - 16);
+      int tw = 0;
+      for (const auto &ln : lines) tw = std::max(tw, textW(ln));
+      const int sw = std::min(bw, tw + con_.charHeight), sx = std::max(12, (vp.width - sw) / 2);
+      for (const auto &ln : lines) {
+        if (++nlines > 8) break;
+        mjrRect rs{sx, y - rowh, sw, rowh};
+        mjr_label(rs, mjFONT_NORMAL, ln.c_str(), 0.05f, 0.06f, 0.08f, 0.80f, 0.95f, 0.92f, 0.65f, &con_);
+        y -= rowh;
+      }
+      y -= 4;
     }
   }
 
@@ -537,8 +1122,8 @@ public:
     if (scn_.ngeom + 3 > scn_.maxgeom)
       return;
 
-    double length = 0.15;
-    double radius = 0.008;
+    double length = 0.06;    // (was 15 cm)
+    double radius = 0.001;   // thin (was 8 mm)
     mjtNum mat[9];
     Eigen::Map<Eigen::Matrix<mjtNum, 3, 3, Eigen::RowMajor>> mat_map(mat);
     mat_map = pose.linear().cast<mjtNum>();
@@ -606,6 +1191,267 @@ public:
   }
 
   bool enabled() const { return enabled_; }
+  bool alive() const { return enabled_ || headless_; }  // the main loops run while this is true
+
+  // SMTM aiming: the fan hits in the plane of the two orange rods (NaN = miss), drawn as a green line on the female
+  void setLaser(const std::vector<Eigen::Vector3d> &pts) { laser_ = pts; }
+  void drawLaser() {
+    const float green[4] = {0.1f, 1.0f, 0.2f, 0.9f};
+    for (size_t i = 0; i + 1 < laser_.size(); ++i) {
+      const Eigen::Vector3d &a = laser_[i], &b = laser_[i + 1];
+      if (!a.allFinite() || !b.allFinite() || (a - b).norm() > 0.004 || scn_.ngeom >= scn_.maxgeom) continue;  // gap: break
+      mjvGeom *g = &scn_.geoms[scn_.ngeom++];
+      mjv_initGeom(g, mjGEOM_CAPSULE, nullptr, nullptr, nullptr, green);
+      mjv_connector(g, mjGEOM_CAPSULE, 0.0005, a.data(), b.data());
+      g->category = mjCAT_DECOR;
+    }
+  }
+
+  // SMTM connector mode (ffw_smtm_controller): no shadows, the right link7 mesh (it carries the D405 mount) at 5 %
+  // so the parts under the wrist stay visible, bottom view on female F1 (keys 1..6 switch, 0 = free camera).
+  void setSmtmView() {
+    if (!enabled_) return;
+    scn_.flags[mjRND_SHADOW] = 0;
+    const int b7 = mj_name2id(m_, mjOBJ_BODY, "arm_r_link7");
+    for (int g = 0; g < m_->ngeom; ++g)
+      if (m_->geom_bodyid[g] == b7 && m_->geom_type[g] == mjGEOM_MESH && m_->geom_group[g] != 3) {
+        const char *mn = mj_id2name(m_, mjOBJ_MESH, m_->geom_dataid[g]);
+        if (mn && std::string(mn).rfind("arm_r_link7", 0) == 0) m_->geom_rgba[4 * g + 3] = 0.05f;
+      }
+    // top jaw 50 % transparent: it hides the connector during insertion (same in live and simulated part modes)
+    const int top_jaw = mj_name2id(m_, mjOBJ_BODY, "gripper_r_top_smtm");
+    for (int g = 0; g < m_->ngeom && top_jaw >= 0; ++g)
+      if (m_->geom_bodyid[g] == top_jaw && m_->geom_rgba[4 * g + 3] > 0.9f) m_->geom_rgba[4 * g + 3] = 0.5f;
+    // hide the marker spheres on both wrists / grippers (TCP, connector origin, peg, hinge, link7 sites)
+    for (const char *wrist : {"arm_l_link7", "arm_r_link7"}) {
+      const int w = mj_name2id(m_, mjOBJ_BODY, wrist);
+      for (int si = 0; si < m_->nsite && w >= 0; ++si) {
+        int b = m_->site_bodyid[si];
+        while (b > 0 && b != w) b = m_->body_parentid[b];
+        if (b == w) m_->site_rgba[4 * si + 3] = 0.0f;
+      }
+    }
+    female_bodies_.clear();
+    female_views_.clear();
+    for (int i = 1; i <= 9; ++i) {  // as many as smtm_parts_live.xml has (N_FEMALE in generate_smtm_parts.py)
+      const std::string f = "live_F" + std::to_string(i);
+      const int b = mj_name2id(m_, mjOBJ_BODY, (f + "_base").c_str());
+      const int ca = mj_name2id(m_, mjOBJ_CAMERA, (f + "_view_a").c_str());
+      const int cb = mj_name2id(m_, mjOBJ_CAMERA, (f + "_view_b").c_str());
+      const int cc = mj_name2id(m_, mjOBJ_CAMERA, (f + "_view_c").c_str());  // mirrored A
+      if (b < 0 || ca < 0 || cb < 0) break;
+      female_bodies_.push_back(b);
+      female_views_.push_back({ca, cb, cc});
+    }
+    follow_ = female_bodies_.empty() ? -1 : 0;
+    initSplitCamsFromModel();
+  }
+
+  // ---- Bottom split-view cameras (SMTM mode) --------------------------------------------------------------
+  // The bottom view is split into three, all relative to the SELECTED female's body frame (x forward = insertion,
+  // y left, z up), so one configuration serves every female and follows the part when it moves:
+  //   left = view A, middle = view B, right = view A mirrored across the female's y = 0 plane (other side).
+  // Only A and B are adjustable. Mouse over a third: left drag = orbit, right drag = pan, middle drag / wheel =
+  // zoom, shift+wheel = field of view. "Save views" writes A, B and the top-view camera as JSON
+  // (default ~/.config/ffw/smtm_split_cams.json); loaded again on the next start.
+  struct SplitCam {
+    Eigen::Vector3d lookat = Eigen::Vector3d::Zero();  // look-at point in the female frame
+    double az_deg = 135.0, el_deg = 30.0, dist = 0.35, fovy = 45.0;
+  };
+
+  void setCamConfigPath(std::string p) { cam_cfg_path_ = std::move(p); }
+  std::string camConfigPath() const { return cam_cfg_path_; }
+  void setViewStatus(std::string s) {
+    view_status_ = std::move(s);
+    view_status_until_ = glfwGetTime() + 5.0;
+  }
+
+  // Defaults = the model's generated live_F<i>_view_a / _view_b cameras (generate_smtm_parts.py VIEW_A / VIEW_B).
+  void initSplitCamsFromModel() {
+    for (int k = 0; k < 2; ++k) {
+      split_cam_[k] = SplitCam();
+      if (female_views_.empty()) continue;
+      const int id = female_views_[0][k];
+      if (id < 0 || id >= m_->ncam) continue;
+      const double *p = m_->cam_pos + 3 * id;
+      const double d = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+      if (d < 1e-6) continue;
+      split_cam_[k].dist = d;
+      split_cam_[k].az_deg = std::atan2(p[1], p[0]) * 180.0 / M_PI;
+      split_cam_[k].el_deg = std::asin(std::clamp(p[2] / d, -1.0, 1.0)) * 180.0 / M_PI;
+      split_cam_[k].fovy = m_->cam_fovy[id];
+    }
+    split_home_[0] = split_cam_[0];
+    split_home_[1] = split_cam_[1];
+  }
+  void resetSplitCams() {
+    split_cam_[0] = split_home_[0];
+    split_cam_[1] = split_home_[1];
+    setViewStatus("views reset");
+  }
+
+  bool loadSplitConfig() {
+    if (cam_cfg_path_.empty()) return false;
+    std::ifstream f(cam_cfg_path_);
+    if (!f) return false;
+    nlohmann::json j;
+    try {
+      f >> j;
+    } catch (...) {
+      return false;
+    }
+    if (!j.is_object()) return false;
+    bool any = false;
+    // top view (free camera, world frame) — saved together with the bottom views
+    if (j.contains("top_view") && j["top_view"].is_object()) {
+      const auto &t = j["top_view"];
+      if (t.contains("lookat") && t["lookat"].is_array() && t["lookat"].size() == 3)
+        for (int i = 0; i < 3; ++i)
+          if (t["lookat"][i].is_number()) cam_top_.lookat[i] = t["lookat"][i].get<double>();
+      auto rd = [&t](const char *n, double &dst) {
+        if (t.contains(n) && t[n].is_number()) dst = t[n].get<double>();
+      };
+      rd("azimuth_deg", cam_top_.azimuth);
+      rd("elevation_deg", cam_top_.elevation);
+      rd("distance_m", cam_top_.distance);
+      cam_top_.distance = std::clamp(cam_top_.distance, 0.05, 20.0);
+      cam_top_.elevation = std::clamp(cam_top_.elevation, -89.9, 89.9);
+      cam_top_home_ = cam_top_;
+      any = true;
+    }
+    for (int k = 0; k < 2; ++k) {
+      const char *key = k == 0 ? "view_a" : "view_b";
+      if (!j.contains(key) || !j[key].is_object()) continue;
+      const auto &v = j[key];
+      SplitCam c = split_cam_[k];
+      auto rd = [&v](const char *n, double &dst) {
+        if (v.contains(n) && v[n].is_number()) dst = v[n].get<double>();
+      };
+      if (v.contains("lookat") && v["lookat"].is_array() && v["lookat"].size() == 3)
+        for (int i = 0; i < 3; ++i)
+          if (v["lookat"][i].is_number()) c.lookat[i] = v["lookat"][i].get<double>();
+      rd("azimuth_deg", c.az_deg);
+      rd("elevation_deg", c.el_deg);
+      rd("distance_m", c.dist);
+      rd("fovy_deg", c.fovy);
+      c.dist = std::clamp(c.dist, 0.005, 20.0);
+      c.el_deg = std::clamp(c.el_deg, -89.9, 89.9);
+      c.fovy = std::clamp(c.fovy, 5.0, 150.0);
+      split_cam_[k] = c;
+      any = true;
+    }
+    // Backspace goes back to the loaded (saved) views, not to the model defaults
+    split_home_[0] = split_cam_[0];
+    split_home_[1] = split_cam_[1];
+    return any;
+  }
+
+  bool saveSplitConfig() {
+    if (cam_cfg_path_.empty() || female_bodies_.empty()) return false;
+    nlohmann::json j;
+    j["version"] = 2;
+    j["frame"] = "view_a/view_b: female body frame (x forward/insertion, y left, z up); top_view: world; metres, deg";
+    j["top_view"] = {{"lookat", {cam_top_.lookat[0], cam_top_.lookat[1], cam_top_.lookat[2]}},
+                     {"azimuth_deg", cam_top_.azimuth},
+                     {"elevation_deg", cam_top_.elevation},
+                     {"distance_m", cam_top_.distance}};
+    for (int k = 0; k < 2; ++k) {
+      const SplitCam &c = split_cam_[k];
+      j[k == 0 ? "view_a" : "view_b"] = {{"lookat", {c.lookat.x(), c.lookat.y(), c.lookat.z()}},
+                                         {"azimuth_deg", c.az_deg},
+                                         {"elevation_deg", c.el_deg},
+                                         {"distance_m", c.dist},
+                                         {"fovy_deg", c.fovy}};
+    }
+    std::error_code ec;
+    const std::filesystem::path p(cam_cfg_path_);
+    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream f(cam_cfg_path_);
+    if (!f) {
+      setViewStatus("save failed: " + cam_cfg_path_);
+      return false;
+    }
+    f << j.dump(2) << "\n";
+    std::string shown = cam_cfg_path_;
+    if (const char *home = std::getenv("HOME"); home) {
+      const std::string h(home);
+      if (shown.rfind(h, 0) == 0) shown = "~" + shown.substr(h.size());
+    }
+    save_flash_until_ = glfwGetTime() + 2.5;
+    setViewStatus("saved: top view + bottom views -> " + shown);
+    std::cout << "[viewer] saved views (top + bottom) to " << cam_cfg_path_ << "\n" << j.dump(2) << std::endl;
+    return true;
+  }
+
+  // Click on the "Save views" button (only drawn in SMTM mode). True = the click was consumed.
+  bool saveButtonClick(double cx, double cy) {
+    if (female_bodies_.empty()) return false;
+    double x, y;
+    cursorToFb(cx, cy, x, y);
+    if (!inRect(save_button_rect_, x, y)) return false;
+    saveSplitConfig();
+    return true;
+  }
+
+  // Write the three cameras into the selected female's model camera slots (fixed cameras, evaluated in its body
+  // frame, so they stay attached to the part). Slots a/b take split_cam_[0] (left) / [1] (middle); slot c is the
+  // left view mirrored across the female's y = 0 plane (right third). mj_camlight re-evaluates them this frame.
+  static SplitCam mirrored(const SplitCam &c) {
+    SplitCam m = c;
+    m.lookat.y() = -m.lookat.y();
+    m.az_deg = -m.az_deg;
+    return m;
+  }
+  void updateSplitCameras() {
+    if (female_views_.empty() || follow_ < 0 || follow_ >= static_cast<int>(female_views_.size())) return;
+    for (int k = 0; k < 3; ++k) {
+      const int id = female_views_[follow_][k];
+      if (id < 0 || id >= m_->ncam) continue;
+      const SplitCam &c = k < 2 ? split_cam_[k] : mirrored(split_cam_[0]);
+      const double az = c.az_deg * M_PI / 180.0, el = c.el_deg * M_PI / 180.0;
+      const Eigen::Vector3d zc(std::cos(el) * std::cos(az), std::cos(el) * std::sin(az), std::sin(el));
+      const Eigen::Vector3d eye = c.lookat + c.dist * zc;
+      Eigen::Vector3d xc = Eigen::Vector3d::UnitZ().cross(zc);
+      if (xc.norm() < 1e-6) xc = Eigen::Vector3d::UnitX();
+      xc.normalize();
+      Eigen::Matrix3d R;
+      R.col(0) = xc;
+      R.col(1) = zc.cross(xc);
+      R.col(2) = zc;
+      const Eigen::Quaterniond q(R);
+      for (int i = 0; i < 3; ++i) m_->cam_pos[3 * id + i] = eye[i];
+      m_->cam_quat[4 * id + 0] = q.w();
+      m_->cam_quat[4 * id + 1] = q.x();
+      m_->cam_quat[4 * id + 2] = q.y();
+      m_->cam_quat[4 * id + 3] = q.z();
+      m_->cam_fovy[id] = c.fovy;
+    }
+  }
+
+  // Drag inside one bottom half: orbit / pan / zoom the split camera, all in the selected female's frame.
+  void dragSplitCamera(double dx, double dy) {
+    int w = 0, h = 0;
+    glfwGetWindowSize(window_, &w, &h);
+    const double vh = std::max(1, h / 2);
+    SplitCam &c = split_cam_[std::clamp(drag_split_, 0, 1)];
+    const bool shift = glfwGetKey(window_, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                       glfwGetKey(window_, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+    if (btn_left_) {  // orbit around the female
+      c.az_deg -= dx * 120.0 / vh;
+      c.el_deg = std::clamp(c.el_deg + dy * 120.0 / vh, -89.9, 89.9);
+    } else if (btn_right_) {  // pan the look-at point in the image plane
+      const double az = c.az_deg * M_PI / 180.0, el = c.el_deg * M_PI / 180.0;
+      const Eigen::Vector3d zc(std::cos(el) * std::cos(az), std::cos(el) * std::sin(az), std::sin(el));
+      Eigen::Vector3d xc = Eigen::Vector3d::UnitZ().cross(zc);
+      if (xc.norm() < 1e-6) xc = Eigen::Vector3d::UnitX();
+      xc.normalize();
+      const Eigen::Vector3d yc = zc.cross(xc);
+      const double world_per_px = 2.0 * c.dist * std::tan(c.fovy * M_PI / 360.0) / vh;
+      c.lookat += (-xc * dx + yc * dy) * world_per_px * (shift ? 0.25 : 1.0);
+    } else {  // zoom
+      c.dist = std::clamp(c.dist * std::exp(2.0 * dy / vh), 0.01, 20.0);
+    }
+  }
 
   static Eigen::Vector3d extract_rpy(const Eigen::Matrix3d &R) {
     double pitch = std::asin(std::clamp(R(0, 2), -1.0, 1.0));
@@ -620,6 +1466,21 @@ private:
   mjvCamera cam_;
   mjvCamera cam_top_;
   mjvCamera cam_home_;
+  std::vector<int> female_bodies_;                // live_F<i>_base body ids (SMTM mode)
+  std::vector<Eigen::Vector3d> laser_;            // green aiming line points (SMTM mode)
+  std::vector<std::array<int, 3>> female_views_;  // its live_F<i>_view_a/_b/_c cameras (3-way bottom view;
+                                                  // _c = mirrored A, -1 if the model predates it)
+  int follow_ = -1;               // bottom view: female index, -1 = free camera
+  int last_mpc_sel_ = -1;         // the executor's selected female at the last status (bottom views follow changes)
+  SplitCam split_cam_[2];         // operator-adjusted bottom halves, in the selected female's body frame
+  SplitCam split_home_[2];        // Backspace restores these (model defaults, before the saved JSON)
+  bool split_visible_ = false;    // the bottom view is currently split (a detected female is selected)
+  int drag_split_ = -1;           // bottom half being dragged (0/1), -1 = none
+  std::string cam_cfg_path_;      // JSON with the split cameras (empty = not configured)
+  std::string view_status_;       // "saved views: ..." line under the buttons
+  double view_status_until_ = 0.0;
+  double save_flash_until_ = 0.0;  // "Saved!" flash on the button
+  mjrRect save_button_rect_{0, 0, 0, 0};
   mjvCamera cam_top_home_;
   mjvCamera *drag_cam_ = nullptr;
   MenuProvider menu_provider_;
@@ -630,12 +1491,38 @@ private:
   mjrRect menu_button_rect_{0, 0, 0, 0};
   std::string menu_status_;
   double menu_status_until_ = 0.0;
+  struct MpcBtn { mjrRect rect; std::string cmd; int select_fi = -1; };
+  std::vector<MpcBtn> mpc_btns_;
+  bool pending_dblclick_ = false;
+  double dbl_fx_ = 0.0, dbl_fy_ = 0.0;
+  double last_click_t_ = 0.0, last_click_x_ = 0.0, last_click_y_ = 0.0;
+  struct MpcViewState {
+    bool valid = false;
+    std::string state = "SELECT";
+    std::string task = "insert";
+    std::string owner = "SPACEMOUSE";
+    bool live = false;
+    std::string mode = "step";
+    double speed = 0.5;
+    int sel = 0;
+    bool locked = false;
+    int seg_idx = 0, seg_total = 0, seg_pct = 0;
+    std::string seg_name;
+    double force_n = -1.0, f_stop = 60.0;
+    std::string preflight, jaw_txt, jaw_mpc, reason, msg;
+    bool can_backoff = false;
+    std::string seq;
+    int seq_len = 0;
+    int seated = 0;
+  } mpc_;
+  std::function<void(const std::string &)> mpc_cmd_cb_;
   bool btn_left_ = false, btn_right_ = false, btn_middle_ = false;
   double last_x_ = 0.0, last_y_ = 0.0;
   mjvOption opt_;
   mjvScene scn_;
   mjrContext con_;
   bool enabled_ = false;
+  bool headless_ = false;
   bool spheres_enabled_ = false;
   bool track_orientation_ = false;
   mjtNum pos_l_[3] = {};
@@ -721,6 +1608,27 @@ public:
     joy_sub_l_ = this->create_subscription<sensor_msgs::msg::Joy>(
         "/left/joy", 10, std::bind(&TeleopNode::joy_callback_l, this, _1));
 
+    handover_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+        "/smtm/handover", 10, [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          if (handover_.exchange(msg->data) != msg->data)
+            RCLCPP_INFO(this->get_logger(), "[handover] %s", msg->data ? "ON: gripper <-> other wrist at the gripper pair margin"
+                                                                       : "OFF");
+        });
+
+    // re-grasp executor: absolute gripper positions by joint name (gripper_l_joint1 / gripper_r_joint1)
+    gripper_cmd_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
+        "/smtm/gripper_cmd", 10, [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
+          std::lock_guard<std::mutex> lock(pose_mutex_);
+          double l = std::numeric_limits<double>::quiet_NaN(), r = l;
+          for (size_t i = 0; i < msg->name.size() && i < msg->position.size(); ++i) {
+            if (msg->name[i] == "gripper_l_joint1") l = msg->position[i];
+            if (msg->name[i] == "gripper_r_joint1") r = msg->position[i];
+          }
+          gripper_cmd_l_ = l;
+          gripper_cmd_r_ = r;
+          RCLCPP_INFO(this->get_logger(), "[gripper_cmd] L %.3f R %.3f (nan = not commanded)", l, r);
+        });
+
     // auto-unstick: the mappers' shaped push (joy_hand /spacemouse/<arm>/push = [x, y, z, precision])
     for (int a = 0; a < 2; ++a) {
       push_sub_[a] = this->create_subscription<std_msgs::msg::Float64MultiArray>(
@@ -735,6 +1643,18 @@ public:
     }
     unstick_event_pub_ = this->create_publisher<std_msgs::msg::String>("/ik_solver/unstick_event", 10);
     unstick_status_pub_ = this->create_publisher<std_msgs::msg::String>("/ik_solver/unstick_status", 10);
+    mpc_cmd_pub_ = this->create_publisher<std_msgs::msg::String>("/smtm_mpc/cmd", 10);
+    mpc_status_sub_ = this->create_subscription<std_msgs::msg::String>(
+        "/smtm_mpc/status", 10,
+        [this](const std_msgs::msg::String::SharedPtr msg) {
+          std::lock_guard<std::mutex> lk(mpc_mutex_);
+          mpc_status_json_ = msg->data;
+          mpc_status_t_ = std::chrono::steady_clock::now();
+          const bool run = msg->data.find("\"state\": \"RUN\"") != std::string::npos ||
+                           msg->data.find("\"state\":\"RUN\"") != std::string::npos;
+          const bool was = mpc_running_.exchange(run);
+          if (was && !run) mpc_handback_pending_.store(true);
+        });
 
     joy_sub_r_ = this->create_subscription<sensor_msgs::msg::Joy>(
         "/right/joy", 10, std::bind(&TeleopNode::joy_callback_r, this, _1));
@@ -842,8 +1762,35 @@ public:
     // 2.0 s the arm plays it while the other arm holds. Let go = cancel (it stops where it is). auto_unstick.hpp.
     this->declare_parameter<bool>("unstick_enabled", false);
     this->declare_parameter<int>("unstick_threads", 8);
-    this->declare_parameter<double>("unstick_max_vel", 1.0);   // rad/s, the timed plan's joint speed limit
-    this->declare_parameter<double>("unstick_max_acc", 2.0);   // rad/s^2
+    // Timing of the played plan (joints rated 4.8 rad/s, teleop IK cap 3.1 rad/s): joint speed / acceleration
+    // limits and the gripper speed along the push line.
+    this->declare_parameter<double>("unstick_max_vel", 2.0);     // rad/s
+    this->declare_parameter<double>("unstick_max_acc", 6.0);     // rad/s^2
+    this->declare_parameter<double>("unstick_line_speed", 0.10); // m/s
+    // Live detected SMTM parts (smtm_parts_live.hpp): from ROS (<smtm_parts_topic>/<key>/pose, PoseStamped) and/or
+    // the detector's JSON result in /dev/shm/<name>_out (same PC). Part poses in the wrist camera frame ("cam", placed
+    // with this model's calibrated camera FK) or in the world ("mujoco"). "off" / empty = that source off.
+    // A part disappears when it has had no pose for smtm_parts_timeout s.
+    // Off by default (normal control); ffw_smtm_controller turns them on.
+    this->declare_parameter<std::string>("smtm_parts_topic", "off");
+    this->declare_parameter<std::string>("smtm_parts_shm", "off");
+    this->declare_parameter<std::string>("smtm_parts_frame", "cam");
+    // Keep-out zones placed from the live female row (include/smtm_zones.hpp rule JSON; "" = the default
+    // "under_row" box, "[]" = none). The arm / gripper keep their collision margin from them like from a wall.
+    this->declare_parameter<std::string>("smtm_zones", "");
+    this->declare_parameter<double>("smtm_parts_timeout", 1.0);  // s
+    // Simulated SMTM parts (no detector / no robot needed for them): 6 females in a row in front of the robot plus
+    // the male clamped in the right gripper at the model's connector-origin site (smtm_parts_live.hpp setPosePartFrame,
+    // constants in main()). Display only, exactly like the live parts.
+    this->declare_parameter<bool>("smtm_sim", false);
+    // Startup: hardware_mode waits for /joint_states to be steady (>=95 Hz over a 1 s window) before snapping the
+    // model to the robot. On a fake robot / simulation that window only adds latency, so smtm_sim.sh disables it:
+    // the model then snaps to the first arriving /joint_states instead (still bounded by the 30 s timeout).
+    this->declare_parameter<bool>("wait_for_stable_joint_states", true);
+
+    // Bottom split-view cameras (SMTM mode) as JSON, written by the viewer's "Save views" button. Empty =
+    // ~/.config/ffw/smtm_split_cams.json when it exists; otherwise the model's generated live_F<i>_view_a/b cameras.
+    this->declare_parameter<std::string>("smtm_view_config", "");
 
     // MuJoCo scene in 3rd_party/robotis_ffw/ that the solver and its viewer
     // load. scene_inverse_kinematic_no_finger.xml = the same model without the
@@ -1023,6 +1970,10 @@ public:
           msg.frozen_joints = get_frozen_joints();
           msg.left_weight_scale = is_left_arm_enabled() ? 1.0 : 0.0;
           msg.right_weight_scale = is_right_arm_enabled() ? 1.0 : 0.0;
+          {
+            std::lock_guard<std::mutex> zl(zone_mu_);
+            msg.zone_boxes = zone_boxes_;
+          }
           if (live_state_published_ && msg == last_live_state_) return;
           live_state_pub_->publish(msg);
           last_live_state_ = msg;
@@ -1061,6 +2012,13 @@ public:
           }
           RCLCPP_INFO(this->get_logger(), "Toggle service: %s", res->message.c_str());
         });
+
+    // Arm configuration (IK fold) switch for a coming task: planned on the unstick planner's threads (it sees the
+    // live SMTM parts), played by the main loop. Answers at once; plan -> query (poll) -> play -> status.
+    fold_srv_ = this->create_service<ffw_collision_checker::srv::FoldPlan>(
+        "/ik_solver/fold",
+        [this](const std::shared_ptr<ffw_collision_checker::srv::FoldPlan::Request> req,
+               std::shared_ptr<ffw_collision_checker::srv::FoldPlan::Response> res) { fold_service(*req, *res); });
 
     reset_to_home_srv_ = this->create_service<std_srvs::srv::Trigger>(
         "/ik_solver/reset_to_home",
@@ -1190,6 +2148,29 @@ public:
 
     // Always subscribe to real/Gazebo robot joint states for sync on mode
     // switch.
+    // Joint posture target for the solver's null space (ffw_ik_solver.h posture_*): names + positions, empty =
+    // off; ignored when older than posture_timeout_s. The SMTM executor sends the insert's own joints during the
+    // remove so the take-out retraces the posture the insert came in with (13:05: it drifted onto the j5 limit).
+    this->declare_parameter<std::string>("joint_range_override", "");
+    this->declare_parameter<double>("posture_weight", 0.2);
+    // Posture guard (posture_guard.hpp) + joint-limit room (ffw_ik_solver.h limit_room_*), 2026-12-15: the IK node
+    // keeps the arm out of dead ends by itself in SpaceMouse teleop (needs unstick_enabled for the search threads).
+    this->declare_parameter<bool>("posture_guard", true);
+    this->declare_parameter<bool>("posture_guard_preempt", true);
+    this->declare_parameter<double>("posture_guard_tight", 0.20);
+    // blocked push, arm and held male > 10 cm from every part: the switch may swing the hand this far (and back)
+    this->declare_parameter<double>("posture_guard_free_swing", 0.08);
+    this->declare_parameter<double>("posture_guard_idle_s", 0.4);
+    this->declare_parameter<double>("limit_room_weight", 0.2);
+    this->declare_parameter<double>("limit_room_band", 0.35);
+    this->declare_parameter<double>("limit_room_step", 0.003);
+    this->declare_parameter<double>("posture_timeout_s", 0.5);
+    posture_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
+        "/ik_solver/posture_target", 10, [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
+          std::lock_guard<std::mutex> pl(posture_mu_);
+          posture_msg_ = *msg;
+          posture_t_ = std::chrono::steady_clock::now();
+        });
     real_joint_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
         "/joint_states", 10,
         [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
@@ -2287,6 +3268,7 @@ private:
     }
   }
   void update_goal_delta_l(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+    mpc_handback();  // takes pose_mutex_ itself: before the lock below
     std::lock_guard<std::mutex> lock(pose_mutex_);
     if (solving_to_home_ || rail_goal_source()) {
       return; // rail mode owns the tick — ignore any EE goal
@@ -2353,6 +3335,7 @@ private:
   }
 
   void update_goal_delta_r(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+    mpc_handback();  // takes pose_mutex_ itself: before the lock below
     std::lock_guard<std::mutex> lock(pose_mutex_);
     if (solving_to_home_ || rail_goal_source()) {
       return; // rail mode owns the tick — ignore any EE goal
@@ -2362,6 +3345,15 @@ private:
     Eigen::Quaterniond rot(msg->pose.orientation.w, msg->pose.orientation.x,
                            msg->pose.orientation.y, msg->pose.orientation.z);
     Eigen::Matrix3d rot_mat = rot.toRotationMatrix();
+
+    if (mpc_running_.load()) {
+      // SMTM MPC owns the right arm: keep last_mapper_r_ synced to joy_hand's parked
+      // stream so handing back to SpaceMouse has delta == 0 (zero fighting, zero jump).
+      last_mapper_r_trans_ = trans;
+      last_mapper_r_rot_ = rot_mat;
+      first_msg_r_ = false;
+      return;
+    }
 
     last_goal_from_quest_r_ = false;
 
@@ -2561,12 +3553,13 @@ private:
     accum_r_trans_ = Eigen::Vector3d::Zero();
     accum_r_rot_ = Eigen::Quaterniond::Identity();
 
-    // last_mapper tracks the APPLIED (leashed) target, not the raw quest goal —
-    // at the quest→delta handoff the first mapper delta is compared against this
-    // baseline, so leaving it on the raw goal would inject the leash slack as a
-    // phantom residual (or, if over kMapperRebaseDist, a stale parked target).
-    last_mapper_r_trans_ = target_r_.translation();
-    last_mapper_r_rot_ = target_r_.linear();
+    // last_mapper tracks the APPLIED (leashed) target when Quest is active (joy_hand paused);
+    // when SMTM MPC drives via /quest/right/ee_target_pose while joy_hand is still streaming
+    // its parked pose, leave last_mapper_r_ tracking joy_hand so delta stays zero on handoff.
+    if (quest_state_r_ != QuestState::CTRL) {
+      last_mapper_r_trans_ = target_r_.translation();
+      last_mapper_r_rot_ = target_r_.linear();
+    }
 
     raw_target_r_ = target_r_;  // §10: pre-clip (leashed) target for quest slow->fast debug
   }
@@ -2733,6 +3726,11 @@ private:
   // Left Meta Quest controller override: thumbstick Y, -1..1 (see
   // update_grippers / kLeftCtrlGripperGain). Guarded by pose_mutex_.
   double left_ctrl_gripper_vel_ = 0.0;
+  // /smtm/gripper_cmd (re-grasp executor, 12-17): absolute gripper positions; NaN = that hand not commanded.
+  // Held until the next message; a message with both NaN hands the grippers back to the buttons / quest.
+  double gripper_cmd_l_ = std::numeric_limits<double>::quiet_NaN();
+  double gripper_cmd_r_ = std::numeric_limits<double>::quiet_NaN();
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr gripper_cmd_sub_;
   static constexpr double kLeftCtrlGripperGain = 0.01;  // rad per tick at full deflection
 
   double quest_leash(QuestState st) const {
@@ -2758,6 +3756,11 @@ private:
   double gripper_l_pos_ = 1.1;
   double gripper_r_pos_ = 1.1;
 
+ public:
+  double gripper_r_command() const { return gripper_r_pos_; }
+
+ private:
+
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_l_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_r_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr quest_pose_sub_l_;
@@ -2779,6 +3782,18 @@ private:
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr tree_srv_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr list_srv_;
   rclcpp::Service<ffw_collision_checker::srv::ToggleJointGroup>::SharedPtr toggle_group_srv_;
+  rclcpp::Service<ffw_collision_checker::srv::FoldPlan>::SharedPtr fold_srv_;
+  // fold switch state (service thread <-> main loop)
+  ffw_unstick::Planner *fold_planner_ = nullptr;
+  std::set<int> guard_ids_;  // fold plans the posture guard played (blend into them instead of refusing)
+  std::mutex fold_mutex_;
+  std::map<int, ffw_unstick::FoldResult> fold_results_;
+  std::map<int, int> fold_arm_;
+  int fold_play_req_ = 0;
+  bool fold_cancel_req_ = false;
+  std::string fold_state_ = "idle", fold_msg_;
+  int fold_state_id_ = 0;
+  double fold_progress_ = 0;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_to_home_srv_;
   rclcpp::Service<ffw_collision_checker::srv::SaveLoadPose>::SharedPtr save_pose_srv_;
   rclcpp::Service<ffw_collision_checker::srv::SaveLoadPose>::SharedPtr load_pose_srv_;
@@ -2803,6 +3818,33 @@ private:
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr real_ee_error_pub_l_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr real_ee_error_pub_r_;
   rclcpp::Publisher<ffw_collision_checker::msg::SolverLiveState>::SharedPtr live_state_pub_;
+  std::mutex zone_mu_;
+  std::vector<double> zone_boxes_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr posture_sub_;
+  std::mutex posture_mu_;
+  sensor_msgs::msg::JointState posture_msg_;
+  std::chrono::steady_clock::time_point posture_t_{};
+
+ public:
+  // the posture target per DOF of m (NaN = none) -> false when there is none / it is stale
+  bool posture_target(const mjModel *m, std::vector<double> &out, double &w) {
+    std::lock_guard<std::mutex> pl(posture_mu_);
+    const double age = std::chrono::duration<double>(std::chrono::steady_clock::now() - posture_t_).count();
+    if (posture_msg_.name.empty() || age > this->get_parameter("posture_timeout_s").as_double()) return false;
+    out.assign(m->nv, std::numeric_limits<double>::quiet_NaN());
+    for (size_t i = 0; i < posture_msg_.name.size() && i < posture_msg_.position.size(); ++i) {
+      const int j = mj_name2id(m, mjOBJ_JOINT, posture_msg_.name[i].c_str());
+      if (j >= 0) out[m->jnt_dofadr[j]] = posture_msg_.position[i];
+    }
+    w = this->get_parameter("posture_weight").as_double();
+    return w > 0;
+  }
+  void set_zone_boxes(const std::vector<double> &b) {
+    std::lock_guard<std::mutex> zl(zone_mu_);
+    zone_boxes_ = b;
+  }
+
+ private:
   rclcpp::TimerBase::SharedPtr live_state_timer_;
   ffw_collision_checker::msg::SolverLiveState last_live_state_;
   bool live_state_published_ = false;
@@ -2820,6 +3862,14 @@ private:
 
   std::atomic<bool> home_reset_requested_{false};
   rclcpp::Publisher<ffw_collision_checker::msg::SolverDebug>::SharedPtr debug_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mpc_cmd_pub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mpc_status_sub_;
+  std::mutex mpc_mutex_;
+  std::string mpc_status_json_;
+  std::chrono::steady_clock::time_point mpc_status_t_{};
+  std::atomic<bool> mpc_running_{false};
+  // set on the MPC RUN -> not-RUN edge; consumed (outside mpc_mutex_) by mpc_handback()
+  std::atomic<bool> mpc_handback_pending_{false};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ee_lock_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr limit_profile_pub_;
   std::map<std::string, bool> ee_locks_;  // menu thread only
@@ -2839,6 +3889,10 @@ private:
   double clip_leash_max_dist_m_ = 0.01;
   double clip_leash_max_angle_rad_ = 0.1;
   std::atomic<double> collision_scale_{0.5};
+  // /smtm/handover (re-grasp executor): while true, each gripper may come as close to the OTHER arm's wrist
+  // (arm_*_link7: camera holder) as the two grippers already may (pair margin gripper_l_/gripper_r_)
+  std::atomic<bool> handover_{false};
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr handover_sub_;
   bool adaptive_step_ = false;
   double step_near_ = 1.0;
   double step_near_m_ = 0.002;
@@ -2970,7 +4024,8 @@ private:
     last_t = trans;
     last_r = rot;
     if (!unstick_hold_released_[a]) return true;
-    const bool acked = (trans - unstick_hold_pose_[a].translation()).norm() < 3e-3;
+    const bool acked = (trans - unstick_hold_pose_[a].translation()).norm() < 3e-3 &&
+                       Eigen::AngleAxisd(rot * unstick_hold_pose_[a].linear().transpose()).angle() < 0.05;
     const bool timeout = std::chrono::steady_clock::now() - unstick_hold_t0_[a] > std::chrono::milliseconds(500);
     if (!acked && !timeout) return true;
     initial = unstick_hold_pose_[a];
@@ -2995,6 +4050,7 @@ public:
   double clip_leash_max_dist_m() const { return clip_leash_max_dist_m_; }
   double clip_leash_max_angle_rad() const { return clip_leash_max_angle_rad_; }
   double collision_scale() const { return collision_scale_.load(); }
+  bool handover() const { return handover_.load(); }
   // Per-tick step size for a target this far (m / rad) from the achieved pose;
   // `far` (the config step_size) when adaptive_step is off.
   double adaptive_step_size(double pos_err, double rot_err, double far) const {
@@ -3023,6 +4079,195 @@ public:
     std::lock_guard<std::mutex> lock(pose_mutex_);
     return a ? last_goal_from_quest_r_ : last_goal_from_quest_l_;
   }
+  // ── fold switch ──
+  void set_fold_planner(ffw_unstick::Planner *p) { fold_planner_ = p; }
+  static nlohmann::json fold_json(const ffw_unstick::FoldResult &f) {
+    nlohmann::json j;
+    j["kind"] = f.kind;
+    j["margin_cur"] = f.margin_cur;
+    j["margin_new"] = f.margin_new;
+    j["min_cur"] = f.min_cur;
+    j["min_new"] = f.min_new;
+    j["solve_s"] = f.solve_s;
+    j["duration_s"] = f.duration_s;
+    j["excursion_mm"] = f.excursion_mm;
+    j["parts_clear_mm"] = f.parts_clear_mm;
+    j["n_folds"] = f.n_folds;
+    j["why"] = f.why;
+    j["trace"] = f.trace;
+    std::vector<double> qe(f.q_end.data(), f.q_end.data() + 7);
+    j["q_end"] = qe;
+    if (!f.X.empty()) {
+      std::vector<double> q0(f.X.front().data(), f.X.front().data() + 7);
+      j["q_start"] = q0;
+    }
+    return j;
+  }
+  void fold_service(const ffw_collision_checker::srv::FoldPlan::Request &rq,
+                    ffw_collision_checker::srv::FoldPlan::Response &rs) {
+    rs.success = false;
+    rs.id = rq.id;
+    nlohmann::json j;
+    if (!fold_planner_) {
+      rs.state = "error";
+      j["error"] = "planner not running (start with unstick:=true)";
+      rs.json = j.dump();
+      return;
+    }
+    std::lock_guard<std::mutex> lk(fold_mutex_);
+    if (rq.command == "plan") {
+      ffw_unstick::FoldRequest fr;
+      fr.arm = rq.arm == "left" ? 0 : 1;
+      for (const auto &p : rq.poses) {
+        Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+        T.linear() = Eigen::Quaterniond(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z)
+                         .normalized()
+                         .toRotationMatrix();
+        T.translation() << p.position.x, p.position.y, p.position.z;
+        fr.poses.push_back(T);
+      }
+      if (rq.tight > 0) fr.tight = rq.tight;
+      if (rq.gain > 0) fr.gain = rq.gain;
+      if (rq.vmax > 0) fr.vmax = rq.vmax;
+      if (rq.amax > 0) fr.amax = rq.amax;
+      if (rq.budget > 0) fr.budget = rq.budget;
+      fr.exclude_female = rq.exclude_female;
+      if (rq.start_q.size() == 7) fr.start_q.assign(rq.start_q.begin(), rq.start_q.end());
+      fr.held_valid = rq.held_valid;
+      if (rq.held_valid) {
+        const auto &h = rq.held;
+        fr.held.linear() =
+            Eigen::Quaterniond(h.orientation.w, h.orientation.x, h.orientation.y, h.orientation.z).normalized().toRotationMatrix();
+        fr.held.translation() << h.position.x, h.position.y, h.position.z;
+      }
+      rs.id = fold_planner_->requestFold(fr);
+      fold_arm_[rs.id] = fr.arm;
+      while (fold_arm_.size() > 16) fold_arm_.erase(fold_arm_.begin());
+      rs.success = true;
+      rs.state = "planning";
+      RCLCPP_INFO(this->get_logger(), "[fold] plan %d requested (%zu poses, target F%d%s)", rs.id, fr.poses.size(),
+                  fr.exclude_female + 1, fr.held_valid ? ", held male checked" : "");
+    } else if (rq.command == "query" || rq.command == "play") {
+      auto it = fold_results_.find(rq.id);
+      if (it == fold_results_.end()) {
+        ffw_unstick::FoldResult f;
+        if (fold_planner_->takeFold(rq.id, f)) {
+          fold_results_[rq.id] = f;
+          while (fold_results_.size() > 8) fold_results_.erase(fold_results_.begin());
+          it = fold_results_.find(rq.id);
+        }
+      }
+      if (it == fold_results_.end()) {
+        rs.success = true;
+        rs.state = "planning";
+      } else if (rq.command == "query") {
+        rs.success = true;
+        rs.state = it->second.kind;
+        j = fold_json(it->second);
+      } else if (it->second.kind != "switch" || it->second.X.empty()) {
+        rs.state = "error";
+        j["error"] = "plan " + std::to_string(rq.id) + " is not a switch (" + it->second.kind + ")";
+      } else if (fold_state_ == "playing" || fold_play_req_) {
+        rs.state = "error";
+        j["error"] = "a switch is already playing";
+      } else {
+        fold_play_req_ = rq.id;
+        fold_state_ = "requested";
+        fold_state_id_ = rq.id;
+        fold_msg_.clear();
+        fold_progress_ = 0;
+        rs.success = true;
+        rs.state = "requested";
+      }
+    } else if (rq.command == "status") {
+      rs.success = true;
+      rs.id = fold_state_id_;
+      rs.state = fold_state_;
+      j["progress"] = fold_progress_;
+      j["msg"] = fold_msg_;
+    } else if (rq.command == "cancel") {
+      if (fold_play_req_) {
+        fold_play_req_ = 0;
+        fold_state_ = "cancelled";
+        fold_msg_ = "cancelled before it started";
+      } else if (fold_state_ == "playing") {
+        fold_cancel_req_ = true;
+      }
+      rs.success = true;
+      rs.state = fold_state_;
+    } else {
+      rs.state = "error";
+      j["error"] = "unknown command '" + rq.command + "' (plan | query | play | status | cancel)";
+    }
+    rs.json = j.dump();
+  }
+  // posture guard: its own fold searches (same planner / play path as the service, not visible to its callers)
+  int guard_submit(const ffw_unstick::FoldRequest &fr) {
+    std::lock_guard<std::mutex> lk(fold_mutex_);
+    const int id = fold_planner_->requestFold(fr);
+    fold_arm_[id] = fr.arm;
+    while (fold_arm_.size() > 16) fold_arm_.erase(fold_arm_.begin());
+    return id;
+  }
+  bool guard_take(int id, ffw_unstick::FoldResult &f) {
+    std::lock_guard<std::mutex> lk(fold_mutex_);
+    if (!fold_planner_->takeFold(id, f)) return false;
+    fold_results_[id] = f;
+    while (fold_results_.size() > 8) fold_results_.erase(fold_results_.begin());
+    return true;
+  }
+  bool fold_busy() {
+    std::lock_guard<std::mutex> lk(fold_mutex_);
+    return fold_play_req_ != 0 || fold_state_ == "playing" || fold_state_ == "requested";
+  }
+  bool guard_owned(int id) {
+    std::lock_guard<std::mutex> lk(fold_mutex_);
+    return guard_ids_.count(id) > 0;
+  }
+  bool guard_play(int id) {
+    std::lock_guard<std::mutex> lk(fold_mutex_);
+    guard_ids_.insert(id);
+    while (guard_ids_.size() > 16) guard_ids_.erase(guard_ids_.begin());
+    if (fold_play_req_ || fold_state_ == "playing" || !fold_results_.count(id)) return false;
+    fold_play_req_ = id;
+    fold_state_ = "requested";
+    fold_state_id_ = id;
+    fold_msg_ = "posture guard";
+    fold_progress_ = 0;
+    return true;
+  }
+  void limit_room(ffw_ik::SolverConfig &c) {
+    c.limit_room_weight = this->get_parameter("limit_room_weight").as_double();
+    c.limit_room_band = this->get_parameter("limit_room_band").as_double();
+    c.limit_room_step = this->get_parameter("limit_room_step").as_double();
+  }
+
+  // main loop: a play request -> its plan (arm, 100 Hz joints)
+  bool fold_take_play(int &id, int &arm, std::vector<ffw_unstick::Vec7> &X) {
+    std::lock_guard<std::mutex> lk(fold_mutex_);
+    if (!fold_play_req_) return false;
+    id = fold_play_req_;
+    fold_play_req_ = 0;
+    auto it = fold_results_.find(id);
+    if (it == fold_results_.end()) return false;
+    X = it->second.X;
+    arm = fold_arm_.count(id) ? fold_arm_[id] : 1;
+    return true;
+  }
+  bool fold_take_cancel() {
+    std::lock_guard<std::mutex> lk(fold_mutex_);
+    const bool c = fold_cancel_req_;
+    fold_cancel_req_ = false;
+    return c;
+  }
+  void fold_set_state(const std::string &st, int id, double prog, const std::string &msg = "") {
+    std::lock_guard<std::mutex> lk(fold_mutex_);
+    fold_state_ = st;
+    fold_state_id_ = id;
+    fold_progress_ = prog;
+    if (!msg.empty() || st != "playing") fold_msg_ = msg;
+  }
+
   // A plan starts playing: both arms ignore mapper goals (the solver is not stepped, the other arm holds).
   void unstick_begin_hold() {
     std::lock_guard<std::mutex> lock(pose_mutex_);
@@ -3047,6 +4292,26 @@ public:
       }
     }
     publish_pose_changed();  // the mappers re-base ee_goal_ onto the achieved poses
+  }
+  // SMTM MPC handback (RUN -> WAIT / PAUSED / STOPPED / DONE). While the MPC ran, joy_hand's goal stayed
+  // parked and its 50 mm / 20 deg lead clamp dragged it along behind the arm. Applying its deltas right after
+  // the handback fed the arm's own motion back into the target (23:25 run: the wrist rotated 44 deg in 2.7 s
+  // with no input). Same cure as the unstick handback: hold the MPC's last target, have the mappers re-base
+  // onto the achieved pose, and ignore mapper goals until they have (or 0.5 s).
+  void mpc_handback() {
+    if (!mpc_handback_pending_.exchange(false)) return;
+    {
+      std::lock_guard<std::mutex> lock(pose_mutex_);
+      const Eigen::Isometry3d *tgt[2] = {&target_l_, &target_r_};
+      for (int a = 0; a < 2; ++a) {
+        unstick_hold_[a] = true;
+        unstick_hold_pose_[a] = *tgt[a];
+        unstick_hold_released_[a] = true;
+        unstick_hold_t0_[a] = std::chrono::steady_clock::now();
+      }
+    }
+    publish_pose_changed();
+    RCLCPP_INFO(this->get_logger(), "[smtm] MPC handed the arm back: mapper goals held until re-based");
   }
   void publish_unstick_event(const std::string &s) {
     std_msgs::msg::String m;
@@ -3218,10 +4483,32 @@ public:
     return count;
   }
 
+  void send_mpc_cmd(const std::string &json_cmd) {
+    if (!mpc_cmd_pub_) return;
+    std_msgs::msg::String msg;
+    msg.data = json_cmd;
+    mpc_cmd_pub_->publish(msg);
+  }
+  void get_mpc_status(std::string &out, double &age_s) {
+    std::lock_guard<std::mutex> lk(mpc_mutex_);
+    out = mpc_status_json_;
+    if (out.empty()) {
+      age_s = -1.0;
+    } else {
+      age_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - mpc_status_t_).count();
+    }
+  }
+  bool is_mpc_running() const { return mpc_running_.load(); }
+
   std::string get_current_mode() const { return current_mode_; }
   void update_grippers(mjModel *m, mjData *d) {
-    if (current_mode_ != "ARM")
+    if (current_mode_ != "ARM") {
+      // the re-grasp executor's gripper command applies in every mode (hardware mode starts in BASE)
+      std::lock_guard<std::mutex> lock(pose_mutex_);
+      if (std::isfinite(gripper_cmd_l_)) gripper_l_pos_ = std::clamp(gripper_cmd_l_, kGripperLMin, kGripperLMax);
+      if (std::isfinite(gripper_cmd_r_)) gripper_r_pos_ = std::clamp(gripper_cmd_r_, kGripperRMin, kGripperRMax);
       return;
+    }
 
     double now = this->now().seconds();
     auto get_step = [now](bool is_pressed, double press_time) {
@@ -3259,6 +4546,9 @@ public:
         gripper_r_pos_ += left_ctrl_gripper_vel_ * kLeftCtrlGripperGain; // left-quest thumbstick override
         gripper_r_pos_ = std::clamp(gripper_r_pos_, kGripperRMin, kGripperRMax);  // XM430 MinPosLimit=130
       }
+      // the re-grasp executor's absolute command wins over buttons / quest for the hand it names
+      if (std::isfinite(gripper_cmd_l_)) gripper_l_pos_ = std::clamp(gripper_cmd_l_, kGripperLMin, kGripperLMax);
+      if (std::isfinite(gripper_cmd_r_)) gripper_r_pos_ = std::clamp(gripper_cmd_r_, kGripperRMin, kGripperRMax);
     }
 
     static int log_counter = 0;
@@ -3292,6 +4582,10 @@ int main(int argc, char **argv) {
     std::cerr << "MuJoCo load error: " << error << "\n";
     return 1;
   }
+  // joint range overrides (e.g. "arm_r_joint5=-2.0:2.0"; the SG2 j5 actuator allows +-pi, the Robotis model
+  // says +-1.57). Before anything copies the model (planner, solver), so all of them see it.
+  for (const auto &s : ffw_ik::applyJointRangeOverride(m, node->get_parameter("joint_range_override").as_string()))
+    RCLCPP_WARN(node->get_logger(), "[joint range] %s", s.c_str());
   mjData *d = mj_makeData(m);
   // Scratch data for per-tick FK of the newest /joint_states (real robot).
   mjData *real_d = mj_makeData(m);
@@ -3329,14 +4623,23 @@ int main(int argc, char **argv) {
   const ffw_ik::CollisionCostConfig col_base = ffw_ik::teleopCollisionConfig();
   ffw_ik::CollisionCostConfig col_cfg = col_base;
   double applied_collision_scale = 1.0;
-  // d_safe x collision_scale (global margin + every pair margin)
+  bool applied_handover = false;
+  // d_safe x collision_scale (global margin + every pair margin); hand-over: + gripper <-> other wrist pairs
   auto apply_collision_scale = [&](double sc) {
     col_cfg = col_base;
     col_cfg.collision_margin = col_base.collision_margin * sc;
+    applied_handover = node->handover();
+    if (applied_handover) {
+      double gm = col_base.collision_margin;
+      for (const auto &pm : col_base.pair_margins)
+        if (pm.body_prefix_a == "gripper_l_" && pm.body_prefix_b == "gripper_r_") gm = pm.margin;
+      col_cfg.pair_margins.insert(col_cfg.pair_margins.begin(),
+                                  {{"gripper_l_", "arm_r_link7", gm}, {"gripper_r_", "arm_l_link7", gm}});
+    }
     for (auto &pm : col_cfg.pair_margins) pm.margin *= sc;
     applied_collision_scale = sc;
-    RCLCPP_INFO(node->get_logger(), "collision d_safe x %.2f: global %.3f m, %zu pair margin(s)",
-                sc, col_cfg.collision_margin, col_cfg.pair_margins.size());
+    RCLCPP_INFO(node->get_logger(), "collision d_safe x %.2f: global %.3f m, %zu pair margin(s)%s",
+                sc, col_cfg.collision_margin, col_cfg.pair_margins.size(), applied_handover ? " (hand-over)" : "");
   };
   apply_collision_scale(node->collision_scale());
 
@@ -3427,47 +4730,79 @@ int main(int argc, char **argv) {
   });
 
   if (node->is_hardware_mode()) {
-    RCLCPP_INFO(
-        node->get_logger(),
-        "Waiting up to 30s for stable /joint_states (>=95Hz for 1s)...");
+    const bool wait_stable = node->get_parameter("wait_for_stable_joint_states").as_bool();
     auto wait_start = std::chrono::steady_clock::now();
-    auto window_start = wait_start;
-    node->get_and_reset_joint_msg_count();
-    bool stable = false;
-
-    while (rclcpp::ok() && !stable && viewer.enabled()) {
-      auto now = std::chrono::steady_clock::now();
-      if (std::chrono::duration_cast<std::chrono::seconds>(now - wait_start)
-              .count() > 30) {
-        RCLCPP_WARN(
-            node->get_logger(),
-            "Timeout waiting for stable /joint_states! Starting anyway.");
-        break;
-      }
-      if (std::chrono::duration_cast<std::chrono::milliseconds>(now -
-                                                                window_start)
-              .count() >= 1000) {
-        int count = node->get_and_reset_joint_msg_count();
-        RCLCPP_INFO(node->get_logger(), "/joint_states rate: %d Hz", count);
-        if (count >= 95) {
-          RCLCPP_INFO(
-              node->get_logger(),
-              "Stable /joint_states achieved! Performing initial sync...");
-          stable = true;
-          node->request_hardware_sync();
+    if (!wait_stable) {
+      // Simulation / fake robot (smtm_sim.sh): no need for the 1 s steady-stream gate — snap to the first
+      // /joint_states. (Waiting for >= 95 Hz here cost ~2 s extra: the rate windows start on node launch and a
+      // 100 Hz stream can measure 94 Hz for a window, so it needed a second window.)
+      long seen = node->get_and_reset_joint_msg_count();
+      while (rclcpp::ok() && seen == 0 && viewer.alive() &&
+             std::chrono::steady_clock::now() - wait_start < std::chrono::seconds(30)) {
+        if (!viewer.render(d)) {
+          rclcpp::shutdown();
+          break;
         }
-        window_start = now;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        seen += node->get_and_reset_joint_msg_count();
       }
+      if (seen > 0) {
+        RCLCPP_INFO(node->get_logger(), "First /joint_states received (%ld msgs) - syncing without the stability "
+                                        "window (wait_for_stable_joint_states:=false)", seen);
+        node->request_hardware_sync();
+      } else {
+        RCLCPP_WARN(node->get_logger(), "No /joint_states after 30s - starting without sync.");
+      }
+    } else {
+      RCLCPP_INFO(
+          node->get_logger(),
+          "Waiting up to 30s for stable /joint_states (>=95Hz for 1s)...");
+      auto window_start = wait_start;
+      node->get_and_reset_joint_msg_count();
+      bool stable = false;
 
-      // Render the viewer so the OS doesn't kill the unresponsive window
-      viewer.render(d);
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      while (rclcpp::ok() && !stable && viewer.alive()) {
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - wait_start)
+                .count() > 30) {
+          RCLCPP_WARN(
+              node->get_logger(),
+              "Timeout waiting for stable /joint_states! Starting anyway.");
+          break;
+        }
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now -
+                                                                  window_start)
+                .count() >= 1000) {
+          int count = node->get_and_reset_joint_msg_count();
+          RCLCPP_INFO(node->get_logger(), "/joint_states rate: %d Hz", count);
+          if (count >= 95) {
+            RCLCPP_INFO(
+                node->get_logger(),
+                "Stable /joint_states achieved! Performing initial sync...");
+            stable = true;
+            node->request_hardware_sync();
+          }
+          window_start = now;
+        }
+
+        // Render the viewer so the OS doesn't kill the unresponsive window (and honor close immediately)
+        if (!viewer.render(d)) {
+          rclcpp::shutdown();
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
     }
 
-    // Wait for sync to actually complete
-    while (rclcpp::ok() && node->is_sync_requested() && viewer.enabled()) {
+    // Wait for sync to actually complete (bounded, so a missing stream cannot hang startup)
+    const auto sync_start = std::chrono::steady_clock::now();
+    while (rclcpp::ok() && node->is_sync_requested() && viewer.alive() &&
+           std::chrono::steady_clock::now() - sync_start < std::chrono::seconds(30)) {
       node->apply_hardware_sync(m, d);
-      viewer.render(d);
+      if (!viewer.render(d)) {
+        rclcpp::shutdown();
+        break;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
@@ -3548,16 +4883,247 @@ int main(int argc, char **argv) {
   if (node->get_parameter("unstick_enabled").as_bool()) {
     ffw_unstick::Options uo;
     uo.threads = std::max<int>(1, node->get_parameter("unstick_threads").as_int());
+    uo.gripper_speed = node->get_parameter("unstick_line_speed").as_double();
     planner = std::make_unique<ffw_unstick::Planner>(m, col_cfg, uo);  // plans respect the current d_safe
     planner->setLimits(node->get_parameter("unstick_max_vel").as_double(),
                        node->get_parameter("unstick_max_acc").as_double());
     planner->setBaseQpos(d->qpos);
-    RCLCPP_INFO(node->get_logger(), "[unstick] native planner ready (%d threads)", uo.threads);
+    node->set_fold_planner(planner.get());
+    RCLCPP_INFO(node->get_logger(), "[unstick] native planner ready (%d threads; fold switch service /ik_solver/fold)",
+                uo.threads);
   }
   ffw_teleop::AutoUnstick au[2] = {ffw_teleop::AutoUnstick(planner.get(), 'l'),
                                    ffw_teleop::AutoUnstick(planner.get(), 'r')};
   ffw_teleop::Vec7 unstick_qprev[2] = {q14_now().head<7>(), q14_now().tail<7>()};
   int unstick_drawn[2] = {-1, -1};
+  // fold switch playback (FoldPlan service)
+  std::vector<ffw_unstick::Vec7> fold_X;
+  double fold_k = 0, fold_speed = 1;
+  bool fold_playing = false, fold_cancel = false;
+  int fold_id = 0, fold_arm = 1, fold_tick = 0;
+  // posture guard (one per arm) + its pending search / switch
+  ffw_teleop::PostureGuard guard[2];
+  int guard_id[2] = {0, 0}, guard_mode[2] = {0, 0}, guard_pend[2] = {0, 0};
+  double guard_t_req[2] = {0, 0};
+  ffw_teleop::Vec7 guard_lo[2], guard_hi[2];
+  for (int a = 0; a < 2; ++a)
+    for (int i = 0; i < 7; ++i) {
+      const std::string n = std::string("arm_") + (a ? "r" : "l") + "_joint" + std::to_string(i + 1);
+      const int j = mj_name2id(m, mjOBJ_JOINT, n.c_str());
+      guard_lo[a][i] = m->jnt_range[2 * j];
+      guard_hi[a][i] = m->jnt_range[2 * j + 1];
+    }
+  const int guard_male_body = mj_name2id(m, mjOBJ_BODY, "live_male");
+  const int guard_male_mocap = guard_male_body >= 0 ? m->body_mocapid[guard_male_body] : -1;
+  Eigen::Quaterniond guard_cad(1, 0, 0, 0);
+  {
+    const int qid = mj_name2id(m, mjOBJ_NUMERIC, "smtm_live_cad_to_part_quat");
+    if (qid >= 0 && m->numeric_size[qid] >= 4) {
+      const double *qq = m->numeric_data + m->numeric_adr[qid];
+      guard_cad = Eigen::Quaterniond(qq[0], qq[1], qq[2], qq[3]).normalized();
+    }
+  }
+  std::unique_ptr<ffw_teleop::SmtmPartsLive> parts;
+  std::vector<rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr> parts_subs;
+  auto source_param = [&](const char *n) {  // "", "off", "none" = that source off
+    const std::string v = node->get_parameter(n).as_string();
+    return (v == "off" || v == "none") ? std::string() : v;
+  };
+  const std::string parts_topic = source_param("smtm_parts_topic");
+  const std::string parts_shm = source_param("smtm_parts_shm");
+  // smtm_sim:=true: no detector — the sim rack below feeds world poses every tick (6 females + the male in the
+  // right gripper). It shares the whole display / aiming-rod / jaw path with the live parts.
+  // Rack layout (edit to move it): x forward, y of F1, pitch along y, height.
+  constexpr double SIM_RACK_X = 0.48, SIM_RACK_Y0 = -0.315, SIM_RACK_DY = 0.105, SIM_RACK_Z = 0.67;
+  const int sim_n_female = [&] {
+    const int id = mj_name2id(m, mjOBJ_NUMERIC, "smtm_live_n_female");
+    return id >= 0 ? static_cast<int>(m->numeric_data[m->numeric_adr[id]]) : 0;
+  }();
+  const bool smtm_sim = node->get_parameter("smtm_sim").as_bool();
+  // Bottom split-view cameras: explicit JSON path, else ~/.config/ffw/smtm_split_cams.json (if present).
+  std::string cam_cfg = node->get_parameter("smtm_view_config").as_string();
+  if (cam_cfg.empty()) {
+    if (const char *home = std::getenv("HOME"))
+      cam_cfg = std::string(home) + "/.config/ffw/smtm_split_cams.json";
+  }
+  if (!parts_topic.empty() || !parts_shm.empty() || smtm_sim) {
+    parts = std::make_unique<ffw_teleop::SmtmPartsLive>(
+        m, smtm_sim ? "" : parts_shm, smtm_sim ? "mujoco" : node->get_parameter("smtm_parts_frame").as_string(),
+        node->get_parameter("smtm_parts_timeout").as_double());
+    if (parts->available()) {
+      if (!parts_topic.empty() && !smtm_sim) {
+        auto *pl = parts.get();
+        for (const std::string &key : parts->keys()) {
+          const std::string t = parts_topic + (parts->useWorld() ? "/mujoco/" : "/") + key + "/pose";
+          parts_subs.push_back(node->create_subscription<geometry_msgs::msg::PoseStamped>(
+              t, 10, [pl, key](const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+                const auto &q = msg->pose.orientation;
+                Eigen::Quaterniond qq(q.w, q.x, q.y, q.z);
+                if (!(qq.norm() > 0.5)) return;
+                Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+                T.linear() = qq.normalized().toRotationMatrix();
+                T.translation() << msg->pose.position.x, msg->pose.position.y, msg->pose.position.z;
+                pl->setPose(key, T);
+              }));
+        }
+      }
+      viewer.setCamConfigPath(cam_cfg);
+      viewer.setSmtmView();
+      viewer.setMpcCmdCallback([&node](const std::string &cmd) { node->send_mpc_cmd(cmd); });
+      if (viewer.loadSplitConfig())
+        RCLCPP_INFO(node->get_logger(), "[parts] bottom-view cameras loaded from %s", cam_cfg.c_str());
+      if (smtm_sim) {
+        RCLCPP_INFO(node->get_logger(),
+                    "[parts] SIMULATED connector rack: 6 females in a row + the male in the right gripper "
+                    "(smtm_sim:=true; no detector input). Bottom views: drag / Save views (S). Config: %s",
+                    cam_cfg.c_str());
+      } else {
+        RCLCPP_INFO(node->get_logger(), "[parts] live SMTM parts (%s frame) from %s%s%s%s",
+                    node->get_parameter("smtm_parts_frame").as_string().c_str(),
+                    parts_topic.empty() ? "" : (parts_topic + "/*/pose").c_str(),
+                    parts_topic.empty() || parts_shm.empty() ? "" : " + ", parts_shm.empty() ? "" : "/dev/shm/",
+                    parts_shm.empty() ? "" : (parts_shm + "_out").c_str());
+      }
+    } else {
+      parts.reset();  // scene without smtm_parts_live.xml / wrist_cam_r
+    }
+  }
+  long parts_seen = 0;
+
+  // ── simulated connector rack (smtm_sim:=true, display only) ──
+  // Six females in a row in front of the robot + the male connector clamped in the right gripper at the model's
+  // connector-origin site (CONN_SITES in generate_smtm.py). Poses are in the PART frame (x forward = insertion
+  // direction, y left, z up), so the row has its openings toward the robot. The male follows the gripper every
+  // tick, so moving the arm aims the orange rods / red balls / green line exactly as on the real robot.
+  const int sim_male_site = mj_name2id(m, mjOBJ_SITE, "right_conn_origin_site");
+  // The latch is a hinged child of the female base; its generated body carries only the mesh, so it must be offset
+  // from the female by the hinge position on the base pivot (<numeric smtm_live_latch_in_female>, emitted by
+  // generate_smtm_parts.py from parts/smtm_base_connector.xml). Without it the latch floats in the middle of the base.
+  const int sim_latch_nid = mj_name2id(m, mjOBJ_NUMERIC, "smtm_live_latch_in_female");
+  Eigen::Vector3d sim_latch_off = Eigen::Vector3d::Zero();
+  if (sim_latch_nid >= 0 && m->numeric_size[sim_latch_nid] >= 3)
+    sim_latch_off = Eigen::Vector3d(m->numeric_data + m->numeric_adr[sim_latch_nid]);
+  auto updateSimParts = [&] {
+    mj_kinematics(m, d);  // current gripper pose for the male
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    for (int i = 1; i <= sim_n_female; ++i) {
+      T.translation() = Eigen::Vector3d(SIM_RACK_X, SIM_RACK_Y0 + SIM_RACK_DY * (i - 1), SIM_RACK_Z);
+      parts->setPosePartFrame("female/F" + std::to_string(i), T);
+      Eigen::Isometry3d L = T;  // latch at its hinge on the base (fully open, like the detector's pose)
+      L.translation() += T.linear() * sim_latch_off;
+      parts->setPosePartFrame("latch/F" + std::to_string(i), L);
+    }
+    if (sim_male_site >= 0) {
+      Eigen::Isometry3d M = Eigen::Isometry3d::Identity();
+      M.translation() = Eigen::Vector3d(d->site_xpos + 3 * sim_male_site);
+      M.linear() = Eigen::Map<const Eigen::Matrix<mjtNum, 3, 3, Eigen::RowMajor>>(d->site_xmat + 9 * sim_male_site)
+                       .cast<double>();
+      parts->setPosePartFrame("male", M);
+    }
+  };
+
+  // ── keep-out zones (smtm_zones.hpp) from the live female row ──
+  std::vector<int> zone_geoms = smtm_zones::zoneGeoms(m), zone_fem_geoms;
+  std::vector<std::vector<int>> zone_fem_groups(9);  // per female (live_F1 .. live_F9), for the near_* anchors
+  for (int g = 0; g < m->ngeom; ++g) {
+    const char *bn = mj_id2name(m, mjOBJ_BODY, m->geom_bodyid[g]);
+    if (bn && std::strncmp(bn, "live_F", 6) == 0 && m->geom_type[g] == mjGEOM_MESH) {
+      zone_fem_geoms.push_back(g);
+      if (bn[6] >= '1' && bn[6] <= '9') zone_fem_groups[bn[6] - '1'].push_back(g);
+    }
+  }
+  const int zone_grip_site = mj_name2id(m, mjOBJ_SITE, "right_gripper_site");
+  int zone_near = -1;
+  std::vector<smtm_zones::Rule> zone_rules;
+  {
+    std::string zs = node->get_parameter("smtm_zones").as_string(), zerr;
+    zone_rules = smtm_zones::parse(zs.empty() ? smtm_zones::kDefaultZones : zs, &zerr);
+    if (!zerr.empty())
+      RCLCPP_ERROR(node->get_logger(), "[zones] smtm_zones not understood (%s): no keep-out zones", zerr.c_str());
+    if (zone_rules.size() > zone_geoms.size()) {
+      RCLCPP_WARN(node->get_logger(), "[zones] %zu rules, the model has %zu zone geoms: extra rules ignored",
+                  zone_rules.size(), zone_geoms.size());
+      zone_rules.resize(zone_geoms.size());
+    }
+    RCLCPP_INFO(node->get_logger(), "[zones] %zu keep-out zone rule(s), %zu zone geoms, %zu female geoms",
+                zone_rules.size(), zone_geoms.size(), zone_fem_geoms.size());
+  }
+  std::vector<double> zone_now;
+  auto updateZones = [&] {
+    if (zone_geoms.empty()) return;
+    double lo[3], hi[3];
+    std::vector<double> z;
+    if (smtm_zones::geomsAabb(m, d, zone_fem_geoms, lo, hi)) {
+      double nlo[3], nhi[3];
+      const bool near = zone_grip_site >= 0 &&
+                        smtm_zones::nearestAabb(m, d, zone_fem_groups, d->site_xpos + 3 * zone_grip_site, zone_near, nlo, nhi);
+      z = near ? smtm_zones::compute(zone_rules, lo, hi, nlo, nhi) : smtm_zones::compute(zone_rules, lo, hi);
+    }
+    bool same = z.size() == zone_now.size();
+    for (size_t i = 0; same && i < z.size(); ++i) same = std::abs(z[i] - zone_now[i]) < 1e-3;
+    if (same) return;
+    zone_now = z;
+    smtm_zones::applyZones(m, zone_geoms, z);
+    mj_kinematics(m, d);
+    if (planner) planner->setZones(z);
+    node->set_zone_boxes(z);
+    for (size_t i = 0; 6 * (i + 1) <= z.size(); ++i)
+      RCLCPP_INFO_THROTTLE(node->get_logger(), *node->get_clock(), 5000,
+                           "[zones] %s (near F%d): x %.3f..%.3f y %.3f..%.3f z %.3f..%.3f", zone_rules[i].name.c_str(), zone_near + 1,
+                           z[6 * i] - z[6 * i + 3], z[6 * i] + z[6 * i + 3], z[6 * i + 1] - z[6 * i + 4],
+                           z[6 * i + 1] + z[6 * i + 4], z[6 * i + 2] - z[6 * i + 5], z[6 * i + 2] + z[6 * i + 5]);
+  };
+
+  // SMTM right top jaw: the IK model has no jaw joint (generate_smtm_ik.py), so the viewer swings body
+  // gripper_r_top_smtm about gripper_r_hinge_site. The real jaw is NOT in /joint_states (gripper_r_joint1 there is
+  // always 0), so the angle comes from the detector's jaw measurement (<smtm_parts_topic>/gripper_r/jaw, model rad)
+  // while fresh, else from the gripper command through the real -> model map of the 2026-11-27 RGB fit
+  // (model = 0.7858 * real - 0.7602), clamped to <numeric gripper_r_jaw_range>.
+  const int jaw_body = mj_name2id(m, mjOBJ_BODY, "gripper_r_top_smtm");
+  const int jaw_site = mj_name2id(m, mjOBJ_SITE, "gripper_r_hinge_site");
+  const int jaw_rng = mj_name2id(m, mjOBJ_NUMERIC, "gripper_r_jaw_range");
+  const bool jaw_ok = jaw_body >= 0 && jaw_site >= 0 && m->site_bodyid[jaw_site] == jaw_body &&
+                      mj_name2id(m, mjOBJ_JOINT, "gripper_r_joint1") < 0;
+  Eigen::Vector3d jaw_p = Eigen::Vector3d::Zero(), jaw_a = Eigen::Vector3d::UnitY();
+  double jaw_lo = -0.75, jaw_hi = 0.16598;
+  if (jaw_ok) {
+    jaw_p = Eigen::Vector3d(m->site_pos + 3 * jaw_site);  // body frame = link7 frame at jaw 0
+    const Eigen::Quaterniond sq(m->site_quat[4 * jaw_site], m->site_quat[4 * jaw_site + 1],
+                                m->site_quat[4 * jaw_site + 2], m->site_quat[4 * jaw_site + 3]);
+    jaw_a = sq.normalized() * Eigen::Vector3d::UnitZ();
+    if (jaw_rng >= 0 && m->numeric_size[jaw_rng] >= 2) {
+      jaw_lo = m->numeric_data[m->numeric_adr[jaw_rng]];
+      jaw_hi = m->numeric_data[m->numeric_adr[jaw_rng] + 1];
+    }
+  }
+  std::mutex jaw_mu;
+  double jaw_meas = 0;
+  auto jaw_meas_t = std::chrono::steady_clock::time_point{};
+  rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr jaw_sub;
+  if (jaw_ok && !parts_topic.empty())
+    jaw_sub = node->create_subscription<std_msgs::msg::Float64>(
+        parts_topic + "/gripper_r/jaw", 10, [&jaw_mu, &jaw_meas, &jaw_meas_t](const std_msgs::msg::Float64::SharedPtr msg) {
+          if (!std::isfinite(msg->data)) return;
+          std::lock_guard<std::mutex> lk(jaw_mu);
+          jaw_meas = msg->data;
+          jaw_meas_t = std::chrono::steady_clock::now();
+        });
+  auto pose_jaw = [&]() {
+    if (!jaw_ok) return;
+    double q;
+    {
+      std::lock_guard<std::mutex> lk(jaw_mu);
+      const bool fresh = std::chrono::duration<double>(std::chrono::steady_clock::now() - jaw_meas_t).count() < 0.5;
+      q = fresh ? jaw_meas : 0.7858 * node->gripper_r_command() - 0.7602;
+    }
+    q = std::clamp(q, jaw_lo, jaw_hi);
+    const Eigen::AngleAxisd R(q, jaw_a);
+    const Eigen::Quaterniond qq(R);
+    const Eigen::Vector3d pos = jaw_p - R * jaw_p;  // rotate about the hinge point
+    for (int k = 0; k < 3; ++k) m->body_pos[3 * jaw_body + k] = pos[k];
+    m->body_quat[4 * jaw_body] = qq.w(), m->body_quat[4 * jaw_body + 1] = qq.x();
+    m->body_quat[4 * jaw_body + 2] = qq.y(), m->body_quat[4 * jaw_body + 3] = qq.z();
+  };
   mjData *dk = mj_makeData(m);  // scratch data for drawing the planned gripper paths
   const auto unstick_t0 = std::chrono::steady_clock::now();
   Eigen::Matrix<double, 14, 1> cmd_q = q14_now(), cmd_v = Eigen::Matrix<double, 14, 1>::Zero();
@@ -3566,7 +5132,7 @@ int main(int argc, char **argv) {
   // Fixed 100 Hz clock (absolute deadlines: work + render time does not add to the period). If a tick overruns by
   // more than 50 ms the clock re-anchors instead of bursting to catch up.
   auto next_tick = std::chrono::steady_clock::now();
-  while (viewer.enabled() && rclcpp::ok()) {
+  while (viewer.alive() && rclcpp::ok()) {
     const auto tick_start = std::chrono::steady_clock::now();
     const double unstick_now = std::chrono::duration<double>(tick_start - unstick_t0).count();
     if (planner) planner->setBaseQpos(d->qpos);  // head etc. for the next plan
@@ -3577,7 +5143,7 @@ int main(int argc, char **argv) {
     bool solved_this_tick = false;
     double solve_time = 0.0;
     Eigen::Isometry3d dbg_target_l = Eigen::Isometry3d::Identity(), dbg_target_r = Eigen::Isometry3d::Identity();
-    if (node->collision_scale() != applied_collision_scale) {
+    if (node->collision_scale() != applied_collision_scale || node->handover() != applied_handover) {
       apply_collision_scale(node->collision_scale());
     }
     // Rail mode owns the tick: read once, gate everything below on it.
@@ -3783,6 +5349,11 @@ int main(int argc, char **argv) {
     // In BASE mode, targets are stationary except for synchronized Z movement.
     ffw_ik::SolverConfig active_cfg = solver_cfg;
     active_cfg.tolerance = node->ik_tolerance(solver_cfg.tolerance);
+    {
+      double pw = 0;
+      if (node->posture_target(m, active_cfg.posture_target, pw)) active_cfg.posture_weight = pw;
+      node->limit_room(active_cfg);
+    }
     if (node->is_solving_to_home()) {
       active_cfg.joint_vel_limit = 0.5; // limit to 0.5 rad/s for slow/safe homing/solving
     } else {
@@ -3805,12 +5376,77 @@ int main(int argc, char **argv) {
     }
 
     ffw_ik::StepResult res;
-    // auto-unstick gate: spacemouse ARM teleop only (no rail, homing, sync, quest goal)
+    // auto-unstick gate: spacemouse ARM teleop only (no rail, homing, sync, quest goal, or active SMTM MPC)
     const bool unstick_allowed = planner && node->get_mode() == "ARM" && !rail_gs && !node->is_solving_to_home() &&
-                                 !node->is_sync_requested();
+                                 !node->is_sync_requested() && !node->is_mpc_running();
     int unstick_playing = -1, unstick_done = -1;
     for (int a = 0; a < 2; ++a)
       if (au[a].state() == ffw_teleop::AutoUnstick::PLAYING) unstick_playing = a;
+    // ── fold switch: start / cancel / play (the arm follows the plan, no solveStep, the other arm holds) ──
+    bool fold_done_now = false, fold_tick_active = false;
+    {
+      int id = 0, arm = 1;
+      std::vector<ffw_unstick::Vec7> X;
+      if (!fold_playing && node->fold_take_play(id, arm, X)) {
+        const Eigen::Matrix<double, 14, 1> q = q14_now();
+        const double off = X.empty() ? 1e9 : (q.segment<7>(7 * arm) - X.front()).cwiseAbs().maxCoeff();
+        char why[160] = "";
+        if (unstick_playing >= 0) std::snprintf(why, sizeof(why), "an unstick plan is playing");
+        else if (rail_gs || node->is_solving_to_home() || node->is_sync_requested())
+          std::snprintf(why, sizeof(why), "rail / homing / sync active");
+        else if (off > (node->guard_owned(id) ? 0.20 : 0.05))
+          std::snprintf(why, sizeof(why), "the arm moved %.3f rad since the plan", off);
+        if (why[0]) {
+          node->fold_set_state("refused", id, 0, why);
+          RCLCPP_WARN(node->get_logger(), "[fold] play %d refused: %s", id, why);
+        } else {
+          if (off > 1e-3 && off <= 0.20) {
+            // the arm crept since the plan (pushed against its limit meanwhile): blend into the plan's start, 0.3 s
+            const ffw_unstick::Vec7 q0 = q.segment<7>(7 * arm), x0 = X.front();
+            std::vector<ffw_unstick::Vec7> B;
+            for (int k = 0; k < 30; ++k) {
+              const double u = ffw_teleop::minJerk(k / 30.0);
+              B.push_back((1 - u) * q0 + u * x0);
+            }
+            X.insert(X.begin(), B.begin(), B.end());
+          }
+          fold_X = std::move(X);
+          fold_k = 0;
+          fold_speed = 1;
+          fold_cancel = false;
+          fold_playing = true;
+          fold_id = id;
+          fold_arm = arm;
+          fold_tick = 0;
+          node->unstick_begin_hold();
+          node->fold_set_state("playing", id, 0);
+          node->publish_unstick_event(std::string("fold start ") + (arm ? "right" : "left"));
+          RCLCPP_INFO(node->get_logger(), "[fold] play %d: %.1f s", id, fold_X.size() / 100.0);
+        }
+      }
+      if (fold_playing) {
+        if (node->fold_take_cancel()) fold_cancel = true;
+        if (rail_gs || node->is_solving_to_home() || node->is_sync_requested()) fold_cancel = true;
+        if (fold_cancel) fold_speed = std::max(0.0, fold_speed - 1.0 / 15.0);  // 0.15 s to a stop
+        const double kmax = static_cast<double>(fold_X.size() - 1);
+        fold_k = std::min(kmax, fold_k + fold_speed);
+        const int k0 = static_cast<int>(fold_k), k1 = std::min<int>(k0 + 1, static_cast<int>(kmax));
+        const double t = fold_k - k0;
+        const ffw_unstick::Vec7 x = (1 - t) * fold_X[k0] + t * fold_X[k1];
+        for (int i = 0; i < 7; ++i) d->qpos[adr14[7 * fold_arm + i]] = x[i];
+        ee_settled = false;
+        fold_tick_active = true;
+        const double prog = kmax > 0 ? fold_k / kmax : 1.0;
+        if (fold_k >= kmax || (fold_cancel && fold_speed <= 0)) {
+          fold_playing = false;
+          fold_done_now = true;
+          node->fold_set_state(fold_k >= kmax ? "done" : "cancelled", fold_id, prog);
+          RCLCPP_INFO(node->get_logger(), "[fold] play %d %s", fold_id, fold_k >= kmax ? "done" : "cancelled");
+        } else if (++fold_tick % 10 == 0) {
+          node->fold_set_state("playing", fold_id, prog);
+        }
+      }
+    }
     if (unstick_playing >= 0 && !unstick_allowed) {
       au[unstick_playing].abort(rail_gs ? "rail mode" : node->is_solving_to_home() ? "homing" : "mode / sync");
       unstick_done = unstick_playing;
@@ -3823,7 +5459,7 @@ int main(int argc, char **argv) {
       if (done) unstick_done = a;
       ee_settled = false;
     }
-    if (unstick_playing >= 0) {
+    if (unstick_playing >= 0 || fold_tick_active) {
       mj_fwdPosition(m, d);
       solver.computeContacts(d, active_cfg.topk_contacts, res.contacts, &col_cfg);
       res.min_dist = res.contacts.closest.empty() ? 0.30 : res.contacts.closest.front().dist;
@@ -4019,11 +5655,11 @@ int main(int argc, char **argv) {
               .cast<double>();
     }
     // ── auto-unstick: handback, or one stall detector per arm ──
-    if (unstick_done >= 0) {
-      const int a = unstick_done;
+    if (unstick_done >= 0 || fold_done_now) {
+      const int a = unstick_done >= 0 ? unstick_done : fold_arm;
       node->unstick_end_hold(achieved_l, achieved_r);
-      au[a].handback(unstick_now);
-      node->publish_unstick_event(std::string("handback ") + (a ? "right" : "left"));
+      if (unstick_done >= 0) au[a].handback(unstick_now);
+      node->publish_unstick_event(std::string(fold_done_now ? "fold handback " : "handback ") + (a ? "right" : "left"));
       err_hist.clear();
       dist_hist.clear();
       ee_settled = false;
@@ -4031,7 +5667,7 @@ int main(int argc, char **argv) {
       prev_target_r = achieved_r;
       prev_raw_target_l = achieved_l;
       prev_raw_target_r = achieved_r;
-    } else if (unstick_playing < 0) {
+    } else if (unstick_playing < 0 && !fold_playing) {
       for (int a = 0; a < 2; ++a) {
         bool prec = false;
         const Eigen::Vector3d push = node->push(a, prec);
@@ -4039,6 +5675,9 @@ int main(int argc, char **argv) {
           au[a].pause();
           continue;
         }
+        // the posture guard goes first (it answers in ~0.15 s and its switch then holds this off); the old 2 s hold
+        // rescue keeps working as before whenever the guard finds nothing
+        if (node->get_parameter("posture_guard").as_bool() && guard_id[a] != 0) continue;  // skip, timer kept
         const Eigen::Matrix<double, 14, 1> q14 = q14_now();
         if (au[a].tick(unstick_now, push, prec, (a ? achieved_r : achieved_l).translation(), q14,
                        adr_lift >= 0 ? d->qpos[adr_lift] : 0.0)) {
@@ -4052,6 +5691,103 @@ int main(int argc, char **argv) {
     }
     unstick_qprev[0] = q14_tick_start.head<7>();
     unstick_qprev[1] = q14_tick_start.tail<7>();
+    // ── posture guard: on-demand checks for dead ends (posture_guard.hpp), switches via the fold playback ──
+    if (planner && node->get_parameter("posture_guard").as_bool()) {
+      Eigen::Isometry3d raw_l, raw_r;
+      node->get_raw_targets(raw_l, raw_r);
+      const bool fb = node->fold_busy();
+      const int idle_ticks = static_cast<int>(100 * node->get_parameter("posture_guard_idle_s").as_double());
+      const Eigen::Matrix<double, 14, 1> q14g = q14_now();
+      for (int a = 0; a < 2; ++a) {
+        auto &G = guard[a];
+        G.cfg().preempt = node->get_parameter("posture_guard_preempt").as_bool();
+        G.cfg().tight = node->get_parameter("posture_guard_tight").as_double();
+        const bool allowed = unstick_allowed && !node->goal_from_quest(a) && unstick_playing < 0 && !fold_playing &&
+                             unstick_done < 0 && !fold_done_now;
+        const Eigen::Isometry3d &ach = a ? achieved_r : achieved_l;
+        const ffw_teleop::Vec7 q = q14g.segment<7>(7 * a);
+        std::vector<Eigen::Isometry3d> poses;
+        const auto mode = G.tick(unstick_now, q, guard_lo[a], guard_hi[a], ach, a ? raw_r : raw_l,
+                                 !allowed || guard_id[a] != 0 || guard_id[1 - a] != 0 || fb, poses);
+        if (mode != ffw_teleop::PostureGuard::NONE) {
+          ffw_unstick::FoldRequest fr;
+          fr.arm = a;
+          fr.poses = poses;
+          const bool blk = mode == ffw_teleop::PostureGuard::BLOCKED;
+          fr.tight = blk ? 0.0 : G.cfg().tight;
+          fr.gain = blk ? 0.0 : 0.05;
+          fr.budget = blk ? 1.0 : 2.0;
+          fr.partial = blk;
+          fr.swivel = true;
+          fr.max_excursion = blk ? 0.025 : 0.015;
+          fr.max_excursion_free = blk ? node->get_parameter("posture_guard_free_swing").as_double() : 0.0;
+          fr.vmax = blk ? 0.8 : 0.5;
+          fr.amax = blk ? 2.0 : 1.2;
+          // the male in this hand, if the detector shows it there (part frame in the gripper-site frame)
+          if (guard_male_mocap >= 0 && d->mocap_pos[3 * guard_male_mocap + 2] > -5) {
+            Eigen::Isometry3d Tb = Eigen::Isometry3d::Identity();
+            Tb.translation() = Eigen::Vector3d(d->mocap_pos + 3 * guard_male_mocap);
+            const double *mq = d->mocap_quat + 4 * guard_male_mocap;
+            Tb.linear() = Eigen::Quaterniond(mq[0], mq[1], mq[2], mq[3]).normalized().toRotationMatrix();
+            Eigen::Isometry3d Rc = Eigen::Isometry3d::Identity();
+            Rc.linear() = guard_cad.toRotationMatrix();
+            const Eigen::Isometry3d part = Tb * Rc.inverse();
+            if ((part.translation() - ach.translation()).norm() < 0.12) {
+              fr.held_valid = true;
+              fr.held = ach.inverse() * part;
+            }
+          }
+          planner->setBaseQpos(d->qpos);  // the joints this tick's achieved pose comes from (not the tick start)
+          guard_id[a] = node->guard_submit(fr);
+          guard_mode[a] = mode;
+          guard_t_req[a] = unstick_now;
+          guard_pend[a] = 0;
+          RCLCPP_INFO(node->get_logger(), "[guard] %s %s: search %d (%zu poses, 2nd-closest joint %.3f rad%s)",
+                      a ? "right" : "left", blk ? "BLOCKED" : "tight", guard_id[a], poses.size(), G.margin2(),
+                      fr.held_valid ? ", held male" : "");
+        }
+        if (guard_id[a]) {
+          ffw_unstick::FoldResult f;
+          if (node->guard_take(guard_id[a], f)) {
+            const bool blk = guard_mode[a] == ffw_teleop::PostureGuard::BLOCKED;
+            RCLCPP_INFO(node->get_logger(), "[guard] %s search %d: %s in %.2f s (current %.3f -> new %.3f rad, reach %d -> %d poses, %d folds, switch %.1f s, hand <= %.0f mm) %s [%s]",
+                        a ? "right" : "left", f.id, f.kind.c_str(), f.solve_s, f.margin_cur, f.margin_new, f.reach_cur,
+                        f.reach_new, f.n_folds, f.duration_s, f.excursion_mm,
+                        f.why.c_str(), f.trace.c_str());
+            if (f.kind == "switch" && blk) {
+              if (allowed && node->guard_play(f.id)) G.setStatus("blocked: switching the arm arrangement");
+            } else if (f.kind == "switch") {
+              guard_pend[a] = f.id;  // played once the operator rests
+              G.setStatus("tight: a roomier arrangement is ready (plays when you rest)");
+            } else if (blk) {
+              G.markDead();
+              G.setStatus("at the edge of reach (no arrangement goes further here)");
+            } else {
+              if (f.kind != "current_ok") G.markTightNone();
+              G.setStatus(f.kind == "current_ok" ? "ok" : "tight: no roomier arrangement here");
+            }
+            guard_id[a] = 0;
+          } else if (unstick_now - guard_t_req[a] > 5.0) {
+            guard_id[a] = 0;  // lost
+          }
+        }
+        if (guard_pend[a]) {
+          if (!allowed) {
+            if (unstick_done >= 0 || fold_done_now || fold_playing) guard_pend[a] = 0;
+          } else if (ticks_since_raw_move >= idle_ticks) {
+            if (node->guard_play(guard_pend[a])) {
+              RCLCPP_INFO(node->get_logger(), "[guard] %s: switching to the roomier arrangement (search %d)",
+                          a ? "right" : "left", guard_pend[a]);
+              G.setStatus("switching to a roomier arrangement");
+            }
+            guard_pend[a] = 0;
+          }
+        }
+      }
+      if (fold_done_now) {
+        guard[fold_arm].clearDead();
+      }
+    }
     if (planner) {
       for (int a = 0; a < 2; ++a) {
         if (au[a].version() != unstick_drawn[a]) {  // (re)compute the planned gripper path for the viewer
@@ -4254,6 +5990,23 @@ int main(int argc, char **argv) {
 
     viewer.setGoalPose(current_target_l, current_target_r,
                        solver_cfg.track_orientation);
+    pose_jaw();
+    if (!parts) mj_kinematics(m, d);  // (parts->update runs it)
+    if (parts) {
+      if (smtm_sim) updateSimParts();  // no detector: 6 females + the male in the right gripper
+      parts->update(m, d);
+      if (planner) planner->setBaseMocap(d->mocap_pos, d->mocap_quat);  // live parts = fold planner obstacles
+      updateZones();
+      viewer.setLaser(parts->laser());
+      std::string mpc_json;
+      double mpc_age = -1.0;
+      node->get_mpc_status(mpc_json, mpc_age);
+      viewer.setMpcStatus(mpc_json, mpc_age);
+      if (parts->results() > 0 && parts_seen == 0)
+        RCLCPP_INFO(node->get_logger(), "[parts] first detection result: %d parts shown (world, body origin):%s",
+                    parts->shown(), parts->describe(d).c_str());
+      parts_seen = parts->results();
+    }
     if (!viewer.render(d)) {
       rclcpp::shutdown();
       break;

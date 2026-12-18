@@ -126,6 +126,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
     "srv/ToggleJointGroup.srv"
     "srv/SaveLoadPose.srv"
     "srv/SolveEePose.srv"
+    "srv/FoldPlan.srv"
     "msg/CollisionCheck.msg"
     "msg/CollisionDebug.msg"
     "msg/SolverLiveState.msg"

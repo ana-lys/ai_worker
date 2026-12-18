@@ -159,6 +159,15 @@ public:
     // becomes ready after the first healthy joint-state window (failsafe_check).
     joint_state_ready_ = !hardware_mode_;
 
+    // Re-send the current mode every second. The one-shot publish below races node start-up: a mapper whose
+    // /teleop_mode subscription matched after it (late discovery) stayed in its default BASE mode for good, so that
+    // arm never moved. Every /teleop_mode handler ignores a repeat of the current mode.
+    mode_repeat_timer_ = this->create_wall_timer(std::chrono::seconds(1), [this]() {
+      std_msgs::msg::String msg;
+      msg.data = current_mode_;
+      mode_pub_->publish(msg);
+    });
+
     // Failsafe timer (checks every 2.5 seconds)
     failsafe_timer_ = this->create_wall_timer(
         std::chrono::milliseconds(2500),
@@ -383,6 +392,7 @@ private:
   bool head_initialized_{false};
   bool was_moving_head_{false};
   std::string current_mode_{"ARM"};
+  rclcpp::TimerBase::SharedPtr mode_repeat_timer_;
 
   std::vector<double> head_lower_limits_;
   std::vector<double> head_upper_limits_;

@@ -2,6 +2,7 @@
 // (scripts/unstick: recover.py / tilt_line.py / bg_plan.py / fast_time.py) onto the robot's own IK solver.
 
 #include "unstick_planner.hpp"
+#include "smtm_zones.hpp"
 #include "teleop_solver_config.hpp"
 
 #include <sys/resource.h>
@@ -14,6 +15,8 @@
 #include <cstdio>
 #include <limits>
 #include <numeric>
+#include <atomic>
+#include <cstdlib>
 #include <random>
 #include <sstream>
 
@@ -24,14 +27,10 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double secSince(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
 
-// Session box (arm_base_link frame, m): [x lo, x hi, y lo, y hi, z lo, z hi], left / right arm
-// (box_session.npz of the 2026-12-03 session: where the gripper actually went).
-constexpr double kBox[2][6] = {
-    {0.10875887326462083, 0.6842067636596038, 0.008431135274548444, 0.47406680390610056, -0.6712834008354246,
-     -0.335671057672528},
-    {0.3401183403887994, 0.5571028167049928, -0.2971717434156335, -0.013248372637380984, -0.5548929630949624,
-     -0.39146633021655247}};
+// The line: up to 15 cm along the push, in 5 mm steps; it ends where the arm cannot follow it safely (joint
+// limits, collision clearance, off the line, joint jump).
 constexpr double kLineMax = 0.15, kStep = 0.005;
+constexpr double kHeldRoom = 0.03;  // m: the held male this far from every other part before a switch is tried here
 constexpr double kScales[] = {1.0, 0.5, 0.25, 0.1, 0.05, 0.02, 0.0};  // orientation weights tried per waypoint
 
 double angleOf(const Eigen::Matrix3d &R) {
@@ -222,9 +221,68 @@ class Ctx {
       const int j = mj_name2id(m_, mjOBJ_JOINT, n);
       if (j >= 0) pinned_.push_back(m_->jnt_qposadr[j]);
     }
-    base_body_ = mj_name2id(m_, mjOBJ_BODY, "arm_base_link");
     jp_.resize(3 * m_->nv);
     jr_.resize(3 * m_->nv);
+    // Parts collision copy (fold planner): the live females + latches (mocap mesh geoms, visual only in the IK model)
+    // collide with every robot geom that has a contype; robot-robot and part-part contacts are off here (the robot's
+    // own clearance comes from the IK model as before).
+    mp_ = mj_copyModel(nullptr, src);
+    pd_ = mj_makeData(mp_);
+    is_part_.assign(mp_->ngeom, false);
+    is_held_.assign(mp_->ngeom, false);
+    zg_m_ = smtm_zones::zoneGeoms(m_);
+    zg_p_ = smtm_zones::zoneGeoms(mp_);
+    part_fem_.assign(mp_->ngeom, -1);
+    for (int g = 0; g < mp_->ngeom; ++g) {
+      const char *bn = mj_id2name(mp_, mjOBJ_BODY, mp_->geom_bodyid[g]);
+      const std::string b = bn ? bn : "";
+      int fi = -1;
+      if (b.rfind("live_F", 0) == 0 && mp_->geom_type[g] == mjGEOM_MESH) {
+        const size_t us = b.find('_', 6);
+        if (us != std::string::npos) fi = std::atoi(b.substr(6, us - 6).c_str()) - 1;
+      }
+      if (fi >= 0) {
+        is_part_[g] = true;
+        part_fem_[g] = fi;
+        mp_->geom_contype[g] = 0;
+        mp_->geom_conaffinity[g] = kPartAffinity;
+        mp_->geom_margin[g] = 0.05;  // contacts reported within 5 cm
+        mp_->geom_gap[g] = 0;
+        n_part_geoms_++;
+      } else if (b == "live_male" && mp_->geom_type[g] == mjGEOM_MESH) {
+        // the male in the hand, placed at site(q) * held per check. It and the parts are all jointless mocap
+        // bodies (welded to the world for MuJoCo), so mj_collision never pairs them: partsClearance measures
+        // them with mj_geomDistance instead.
+        is_held_[g] = true;
+        const char *gn = mj_id2name(mp_, mjOBJ_GEOM, g);
+        const std::string gs = gn ? gn : "";
+        // the housing (horn + brace) bounds the male; the pins are inside it
+        if (gs.find("horn") != std::string::npos || gs.find("brace") != std::string::npos) held_geoms_.push_back(g);
+        mp_->geom_contype[g] = 0;
+        mp_->geom_conaffinity[g] = 0;
+        const int mid = mp_->body_mocapid[mp_->geom_bodyid[g]];
+        if (mid >= 0) held_mocap_ = mid;
+      } else {
+        mp_->geom_conaffinity[g] = 0;
+      }
+    }
+    // live_male body frame = part frame * R(cad_to_part) (the mesh geoms keep the CAD axes; generate_smtm_parts.py)
+    const int cq = mj_name2id(mp_, mjOBJ_NUMERIC, "smtm_live_cad_to_part_quat");
+    if (cq >= 0 && mp_->numeric_size[cq] >= 4) {
+      const double *v = mp_->numeric_data + mp_->numeric_adr[cq];
+      held_cad_ = Eigen::Quaterniond(v[0], v[1], v[2], v[3]).normalized().toRotationMatrix();
+    }
+    hand_body_.assign(mp_->nbody, false);
+    for (const char *ln : {"arm_l_link7", "arm_r_link7"}) {
+      const int l7 = mj_name2id(mp_, mjOBJ_BODY, ln);
+      if (l7 < 0) continue;
+      for (int b = 1; b < mp_->nbody; ++b)
+        for (int x = b; x > 0; x = mp_->body_parentid[x])
+          if (x == l7) {
+            hand_body_[b] = true;
+            break;
+          }
+    }
   }
   ~Ctx() {
     solver_.reset();
@@ -232,8 +290,107 @@ class Ctx {
     mj_deleteData(d_);
     mj_deleteData(gd_);
     mj_deleteData(kd_);
+    mj_deleteData(pd_);
+    mj_deleteModel(mp_);
     mj_deleteModel(m_);
   }
+
+  // live part poses + the target female (not an obstacle) for the next parts checks
+  void setParts(const std::vector<double> &mpos, const std::vector<double> &mquat, int exclude_female) {
+    mpos_ = mpos;
+    mquat_ = mquat;
+    for (int g = 0; g < mp_->ngeom; ++g)
+      if (is_part_[g]) mp_->geom_conaffinity[g] = part_fem_[g] == exclude_female ? 0 : kPartAffinity;
+  }
+  void setUseParts(bool on) { use_parts_ = on; }
+  // the male in the hand (part-frame pose in the arm's gripper-site frame); off = parked, not checked
+  void setHeld(bool on, const Eigen::Isometry3d &held) {
+    held_on_ = on && held_mocap_ >= 0;
+    held_ = held;
+  }
+  bool heldChecked() const { return held_on_; }
+  // keep-out zones: the arm keeps its collision margin from them (IK model, like a wall); the male is measured too
+  void setZones(const std::vector<double> &boxes) {
+    smtm_zones::applyZones(m_, zg_m_, boxes);
+    smtm_zones::applyZones(mp_, zg_p_, boxes);
+    n_zones_ = static_cast<int>(boxes.size() / 6);
+  }
+  int nPartGeoms() const { return n_part_geoms_; }
+
+  // smallest (distance - kPartDsafe) between robot geoms and the live parts at q; hand = include the gripper side
+  // (link7 and everything below it); 0.30 when nothing is near
+  double partsClearance(const Vec14 &q, bool hand) {
+    if (!n_part_geoms_ || mpos_.size() != static_cast<size_t>(3 * mp_->nmocap)) return 0.30;
+    std::copy(base_.begin(), base_.end(), pd_->qpos);
+    for (int i = 0; i < 14; ++i) pd_->qpos[adr_[i]] = q[i];
+    std::copy(mpos_.begin(), mpos_.end(), pd_->mocap_pos);
+    std::copy(mquat_.begin(), mquat_.end(), pd_->mocap_quat);
+    mj_kinematics(mp_, pd_);
+    if (held_mocap_ >= 0) {
+      double *hp = pd_->mocap_pos + 3 * held_mocap_, *hq = pd_->mocap_quat + 4 * held_mocap_;
+      if (held_on_ && site_[arm_] >= 0) {
+        Eigen::Isometry3d M = sitePose(pd_, site_[arm_]) * held_;
+        M.linear() = M.linear() * held_cad_;
+        const Eigen::Quaterniond qm(M.linear());
+        for (int k = 0; k < 3; ++k) hp[k] = M.translation()[k];
+        hq[0] = qm.w(), hq[1] = qm.x(), hq[2] = qm.y(), hq[3] = qm.z();
+      } else {
+        hp[0] = hp[1] = 0;
+        hp[2] = -10;
+        hq[0] = 1;
+        hq[1] = hq[2] = hq[3] = 0;
+      }
+      mj_kinematics(mp_, pd_);
+    }
+    mj_comPos(mp_, pd_);
+    mj_collision(mp_, pd_);
+    double best = 0.30;
+    for (int i = 0; i < pd_->ncon; ++i) {
+      const mjContact &c = pd_->contact[i];
+      const bool p1 = is_part_[c.geom1], p2 = is_part_[c.geom2];
+      if (p1 == p2) continue;
+      const int rg = p1 ? c.geom2 : c.geom1;
+      if (!hand && (hand_body_[mp_->geom_bodyid[rg]] || is_held_[rg])) continue;
+      best = std::min(best, static_cast<double>(c.dist) - kPartDsafe);
+    }
+    if (held_on_ && hand) best = std::min(best, heldDist() - kPartDsafe);
+    return best;
+  }
+
+  // the held male to the nearest obstacle part (m, up to 5 cm) at the pose partsClearance last placed it
+  double heldDist() const {
+    constexpr double kMax = 0.05;  // same reach as the parts' contact margin
+    double best = kMax;
+    for (int hg : held_geoms_)
+      for (int pg = 0; pg < mp_->ngeom; ++pg) {
+        if (!is_part_[pg] || !mp_->geom_conaffinity[pg]) continue;  // the target female is not an obstacle
+        const double cd = Eigen::Vector3d(pd_->geom_xpos[3 * hg] - pd_->geom_xpos[3 * pg],
+                                          pd_->geom_xpos[3 * hg + 1] - pd_->geom_xpos[3 * pg + 1],
+                                          pd_->geom_xpos[3 * hg + 2] - pd_->geom_xpos[3 * pg + 2]).norm();
+        if (cd - mp_->geom_rbound[hg] - mp_->geom_rbound[pg] > kMax) continue;
+        best = std::min(best, static_cast<double>(mj_geomDistance(mp_, pd_, hg, pg, kMax, nullptr)));
+      }
+    for (int hg : held_geoms_)
+      for (int k = 0; k < n_zones_ && k < static_cast<int>(zg_p_.size()); ++k)
+        best = std::min(best, static_cast<double>(mj_geomDistance(mp_, pd_, hg, zg_p_[k], kMax, nullptr)));
+    return best;
+  }
+  // the held male's distance to the parts with the arm at q (5 cm = nothing near; 1 when no male is held)
+  double heldDistAt(const Vec14 &q) {
+    if (!held_on_) return 1.0;
+    partsClearance(q, false);  // places the parts and the male
+    return heldDist();
+  }
+
+  void armIntoQpos(int arm, const std::vector<double> &q7, std::vector<double> &qpos) const {
+    for (int i = 0; i < 7; ++i) qpos[adr_[7 * arm + i]] = q7[i];
+  }
+  Vec14 q14FromQpos(const std::vector<double> &qpos) const {
+    Vec14 q;
+    for (int i = 0; i < 14; ++i) q[i] = qpos[adr_[i]];
+    return q;
+  }
+  double liftFromQpos(const std::vector<double> &qpos) const { return lift_adr_ >= 0 ? qpos[lift_adr_] : 0.0; }
 
   // base qpos of a request: its full qpos with the lift and arms of the request; this arm = rq.arm
   void setBaseFromRequest(const std::vector<double> &qpos, const Request &rq) {
@@ -270,11 +427,6 @@ class Ctx {
     me = sitePose(kd_, site_[arm_]);
     other = sitePose(kd_, site_[1 - arm_]);
   }
-  Eigen::Vector3d armBase() {
-    std::copy(base_.begin(), base_.end(), kd_->qpos);
-    mj_kinematics(m_, kd_);
-    return Eigen::Vector3d(kd_->xpos[3 * base_body_], kd_->xpos[3 * base_body_ + 1], kd_->xpos[3 * base_body_ + 2]);
-  }
 
   // min clearance (dist - d_safe) over all pairs at q
   double clearance(const Vec14 &q) {
@@ -282,13 +434,14 @@ class Ctx {
     mj_fwdPosition(m_, kd_);
     ffw_ik::ContactResult cr;
     solver_->computeContacts(kd_, 1, cr, &col_);
-    return cr.closest.empty() ? 0.30 - col_.collision_margin : cr.closest.front().clearance();
+    const double rc = cr.closest.empty() ? 0.30 - col_.collision_margin : cr.closest.front().clearance();
+    return use_parts_ ? std::min(rc, partsClearance(q, true)) : rc;
   }
 
   // goal(): from seed, solveStep toward (this arm T, R0 | other arm held) with orientation weight x s until it stops
   // moving (<= 400 steps). Returns q; pe = position error (m), ae = orientation error (deg), c = clearance.
   Vec14 goal(const Vec14 &seed, const Eigen::Vector3d &T, const Eigen::Matrix3d &R0, const Eigen::Isometry3d &other,
-             double s, double &pe, double &ae, double &c) {
+             double s, double &pe, double &ae, double &c, double tol = -1) {
     put(d_, seed);
     mj_fwdPosition(m_, d_);
     eh_.clear();
@@ -299,6 +452,7 @@ class Ctx {
     ffw_ik::SolverConfig cfg = cfg_;
     cfg.ori_weight *= s;
     cfg.dynamic_ori_far_discount = 1.0;
+    if (tol > 0) cfg.tolerance = tol;
     const Eigen::Isometry3d &tl = arm_ == 0 ? tgt : other, &tr = arm_ == 0 ? other : tgt;
     Vec14 last = seed, q = seed;
     for (int it = 0; it < 400; ++it) {
@@ -366,13 +520,28 @@ class Ctx {
     return T;
   }
 
+  static constexpr int kPartAffinity = 0xFFFF;  // parts collide with any robot contype bit
+  static constexpr double kPartDsafe = 0.010;   // m: arm links keep 1 cm from the parts
+  mjModel *mp_ = nullptr;
+  mjData *pd_ = nullptr;
+  std::vector<bool> is_part_, hand_body_, is_held_;
+  std::vector<int> held_geoms_, zg_m_, zg_p_;
+  int n_zones_ = 0;
+  int held_mocap_ = -1;
+  bool held_on_ = false;
+  Eigen::Isometry3d held_ = Eigen::Isometry3d::Identity();
+  Eigen::Matrix3d held_cad_ = Eigen::Matrix3d::Identity();
+  std::vector<int> part_fem_;
+  std::vector<double> mpos_, mquat_;
+  int n_part_geoms_ = 0;
+  bool use_parts_ = false;
   mjModel *m_ = nullptr;
   mjData *d_ = nullptr, *gd_ = nullptr, *kd_ = nullptr;
   std::unique_ptr<ffw_ik::IKSolver> solver_, goal_solver_;
   ffw_ik::SolverConfig cfg_;
   ffw_ik::CollisionCostConfig col_;
   std::deque<double> eh_, dh_;
-  int adr_[14], dof_[14], site_[2] = {-1, -1}, base_body_ = -1, arm_ = 0, lift_adr_ = -1;
+  int adr_[14], dof_[14], site_[2] = {-1, -1}, arm_ = 0, lift_adr_ = -1;
   double lo_[14], hi_[14];
   std::vector<int> pinned_;
   std::vector<double> base_, jp_, jr_;
@@ -434,6 +603,106 @@ std::vector<Vec7> sampleFolds(Ctx &c, const Vec14 &q14, const std::vector<int> &
       out.push_back(c.mine(g));
   }
   return out;
+}
+
+// Other IK folds by a SWEEP over the arm's redundancy (the 1-D self-motion of a 7-joint arm): pin joint k at a value,
+// solve the other 6 for the exact gripper pose (damped least squares, projected onto the joint limits) from a few
+// starts.  Every pinned value of every swept joint lands on whatever fold passes through it, so folds the random
+// seeds miss (narrow, far from the current one) are found.  Tasks are (joint, slice range) chunks for the pool.
+std::vector<Vec7> sweepFolds(Ctx &c, const Vec14 &q14, int k, int i0, int i1, int nslice, double cmin) {
+  Eigen::Isometry3d P0, other;
+  c.fk(q14, P0, other);
+  const Vec7 qo = q14.segment<7>(7 * (1 - c.arm())), qme = c.mine(q14);
+  std::vector<Vec7> out;
+  std::mt19937_64 rng(7919 * k + i0);
+  for (int i = i0; i < i1; ++i) {
+    const double v = c.lo(k) + 1e-3 + (c.hi(k) - c.lo(k) - 2e-3) * (i + 0.5) / nslice;
+    for (int s = 0; s < 3; ++s) {
+      Vec7 q;
+      for (int j = 0; j < 7; ++j)
+        q[j] = s == 0 ? std::clamp(qme[j], c.lo(j), c.hi(j))
+                      : std::uniform_real_distribution<double>(c.lo(j), c.hi(j))(rng);
+      q[k] = v;
+      bool ok = false;
+      for (int it = 0; it < 60; ++it) {
+        Eigen::Vector3d p;
+        Eigen::Matrix3d R;
+        Eigen::Matrix<double, 3, 7> Jp, Jr;
+        c.siteJac(q, qo, p, R, Jp, Jr);
+        Eigen::Matrix<double, 6, 1> e;
+        e.head<3>() = P0.translation() - p;
+        const Eigen::AngleAxisd aa(P0.linear() * R.transpose());
+        e.tail<3>() = aa.axis() * aa.angle();
+        if (e.head<3>().norm() < 2e-4 && e.tail<3>().norm() < 2e-3) {
+          ok = true;
+          break;
+        }
+        Eigen::Matrix<double, 6, 7> J;
+        J.topRows<3>() = Jp;
+        J.bottomRows<3>() = Jr * 0.1;   // 1 rad ~ 10 cm
+        e.tail<3>() *= 0.1;
+        J.col(k).setZero();
+        const Eigen::Matrix<double, 6, 6> A = J * J.transpose() + 1e-5 * Eigen::Matrix<double, 6, 6>::Identity();
+        Vec7 dq = J.transpose() * A.ldlt().solve(e);
+        const double n = dq.cwiseAbs().maxCoeff();
+        if (n > 0.3) dq *= 0.3 / n;
+        q += dq;
+        for (int j = 0; j < 7; ++j) q[j] = std::clamp(q[j], c.lo(j), c.hi(j));
+      }
+      if (!ok) continue;
+      if ((q - qme).cwiseAbs().maxCoeff() <= 0.3) break;   // the current fold itself
+      if (c.clearance(c.with(q14, q)) < cmin) continue;
+      out.push_back(q);
+      break;
+    }
+  }
+  return out;
+}
+
+// Elbow swivel: walk this arm's 1-D null space (6-D gripper task, 7 joints) from q14 in direction sgn, holding the
+// gripper pose (Newton correction each step), up to n steps of h rad (joint-space norm).  Stops at a joint limit, a
+// robot clearance below cmin or a live part within 1 cm of an arm link.  path[0] = start.
+std::vector<Vec7> swivelWalk(Ctx &c, const Vec14 &q14, int sgn, double h, int n, double cmin) {
+  Eigen::Isometry3d P0, other;
+  c.fk(q14, P0, other);
+  const Vec7 qo = q14.segment<7>(7 * (1 - c.arm()));
+  Vec7 q = c.mine(q14), prev_dir = Vec7::Zero();
+  std::vector<Vec7> path{q};
+  for (int k = 0; k < n; ++k) {
+    Eigen::Vector3d p;
+    Eigen::Matrix3d R;
+    Eigen::Matrix<double, 3, 7> Jp, Jr;
+    c.siteJac(q, qo, p, R, Jp, Jr);
+    Eigen::Matrix<double, 6, 7> J;
+    J << Jp, Jr;
+    Eigen::JacobiSVD<Eigen::Matrix<double, 6, 7>> svd(J, Eigen::ComputeFullV);
+    Vec7 nd = svd.matrixV().col(6);
+    if (k == 0) nd *= sgn * (nd[2] >= 0 ? 1.0 : -1.0);  // a fixed sign convention per direction (joint 3 = upper arm roll)
+    else if (nd.dot(prev_dir) < 0) nd = -nd;
+    prev_dir = nd;
+    Vec7 qn = q + h * nd;
+    for (int it = 0; it < 4; ++it) {  // back onto the gripper pose
+      c.siteJac(qn, qo, p, R, Jp, Jr);
+      J << Jp, Jr;
+      Eigen::Matrix<double, 6, 1> e;
+      e.head<3>() = P0.translation() - p;
+      const Eigen::AngleAxisd aa(P0.linear() * R.transpose());
+      e.tail<3>() = aa.axis() * aa.angle();
+      if (e.head<3>().norm() < 1e-5 && e.tail<3>().norm() < 1e-4) break;
+      const Eigen::Matrix<double, 6, 6> JJt = J * J.transpose() + 1e-6 * Eigen::Matrix<double, 6, 6>::Identity();
+      qn += J.transpose() * JJt.ldlt().solve(e);
+    }
+    bool lim = false;  // only a joint moving further INTO its limit stops the walk (it may start on one)
+    for (int j = 0; j < 7; ++j)
+      lim = lim || (qn[j] < c.lo(j) + 0.005 && qn[j] < q[j]) || (qn[j] > c.hi(j) - 0.005 && qn[j] > q[j]);
+    if (lim) break;
+    for (int j = 0; j < 7; ++j) qn[j] = std::clamp(qn[j], c.lo(j), c.hi(j));
+    const Vec14 q14n = c.with(q14, qn);
+    if (c.clearance(q14n) < cmin || c.partsClearance(q14n, false) < 0) break;
+    q = qn;
+    path.push_back(q);
+  }
+  return path;
 }
 
 // One smooth detour q0 -> e in joint space (N inner control points) that keeps the gripper near its start pose:
@@ -611,13 +880,140 @@ void assess(Ctx &c, const std::vector<Vec7> &Q, const Vec7 &qo, const Eigen::Iso
   }
 }
 
+// Follow gripper poses from start with the IK node's local solve (5 mm / 3 deg steps, full orientation weight), as the
+// IK node will track them. Scores the joints' distance to their limits: w1 = closest joint, w2 = second closest,
+// minimum over the whole way. Fails where it cannot follow (> 2 mm / 2 deg), jumps, clips the robot (below cmin) or
+// an arm link comes within 1 cm of a live part (the hand is the same in every fold and is the MPC's to check).
+struct FollowRes {
+  bool ok = false;
+  double w1 = 9, w2 = 9;
+  int reached = 0;  // poses fully followed
+  std::string why;
+};
+
+// FFW_FOLD_DEBUG=<dir>: every followPoses call writes <dir>/follow_<n>.jsonl, one line per solver step (target,
+// reached gripper pose, the arm's 7 joints, misses, clearances) and a last line with the verdict (12-17: render
+// where a "cannot follow pose k" happens).
+struct FollowDbg {
+  FILE *f = nullptr;
+  explicit FollowDbg(size_t n_poses) {
+    const char *d = std::getenv("FFW_FOLD_DEBUG");
+    if (!d || !*d) return;
+    static std::atomic<int> cnt{0};
+    char path[512];
+    std::snprintf(path, sizeof(path), "%s/follow_%04d.jsonl", d, cnt++);
+    f = std::fopen(path, "w");
+    if (f) std::fprintf(f, "{\"poses\": %zu}\n", n_poses);
+  }
+  ~FollowDbg() { if (f) std::fclose(f); }
+  static void pose(FILE *f, const char *key, const Eigen::Vector3d &t, const Eigen::Matrix3d &R) {
+    const Eigen::Quaterniond q(R);
+    std::fprintf(f, "\"%s\": [%.5f, %.5f, %.5f, %.6f, %.6f, %.6f, %.6f]", key, t.x(), t.y(), t.z(), q.w(), q.x(), q.y(),
+                 q.z());
+  }
+  void step(Ctx &c, size_t k, int i, int n, const Eigen::Vector3d &T, const Eigen::Matrix3d &R, const Vec14 &q,
+            double pe, double ae, double cl, double pc);
+  void verdict(const FollowRes &r);
+};
+
+FollowRes followPoses(Ctx &c, const Vec14 &start, const std::vector<Eigen::Isometry3d> &poses, double cmin,
+                      Clock::time_point deadline) {
+  FollowRes r;
+  FollowDbg dbg(poses.size());
+  struct V { FollowDbg &d; FollowRes &r; ~V() { d.verdict(r); } } vguard{dbg, r};
+  Eigen::Isometry3d A, other;
+  c.fk(start, A, other);
+  auto score = [&](const Vec14 &q) {
+    const Vec7 x = c.mine(q);
+    double m[7];
+    for (int j = 0; j < 7; ++j) m[j] = std::min(x[j] - c.lo(j), c.hi(j) - x[j]);
+    std::sort(m, m + 7);
+    r.w1 = std::min(r.w1, m[0]);
+    r.w2 = std::min(r.w2, m[1]);
+  };
+  Vec14 cur = start;
+  score(cur);
+  char buf[160];
+  for (size_t k = 0; k < poses.size(); ++k) {
+    const Eigen::Isometry3d &B = poses[k];
+    const double dp = (B.translation() - A.translation()).norm();
+    const double da = angleOf(A.linear().transpose() * B.linear());
+    const int n = std::max(1, static_cast<int>(std::ceil(std::max(dp / kStep, da / (3.0 * M_PI / 180.0)))));
+    const Eigen::Quaterniond qa(A.linear()), qb(B.linear());
+    for (int i = 1; i <= n; ++i) {
+      if (Clock::now() > deadline) {
+        r.why = "out of time";
+        return r;
+      }
+      const double u = static_cast<double>(i) / n;
+      const Eigen::Vector3d T = A.translation() + u * (B.translation() - A.translation());
+      const Eigen::Matrix3d R = qa.slerp(u, qb).toRotationMatrix();
+      double pe = 0, ae = 0, cl = 0;
+      // the IK node runs with ik_tolerance 1e-4 (launch); the teleop default 2.5 mm stops short of a 2 mm check
+      const Vec14 q = c.goal(cur, T, R, other, 1.0, pe, ae, cl, 1e-4);
+      if (dbg.f) dbg.step(c, k, i, n, T, R, q, pe, ae, cl, c.partsClearance(q, false));
+      if (pe > 2e-3 || ae > 2.0) {
+        std::snprintf(buf, sizeof(buf), "cannot follow pose %zu (%.1f mm %.1f deg)", k, pe * 1e3, ae);
+        r.why = buf;
+        return r;
+      }
+      if ((c.mine(q) - c.mine(cur)).cwiseAbs().maxCoeff() > 0.3) {
+        std::snprintf(buf, sizeof(buf), "joint jump at pose %zu", k);
+        r.why = buf;
+        return r;
+      }
+      if (cl < cmin) {
+        std::snprintf(buf, sizeof(buf), "robot clearance %.1f mm at pose %zu", cl * 1e3, k);
+        r.why = buf;
+        return r;
+      }
+      const double pc = c.partsClearance(q, false);
+      if (pc < 0) {
+        std::snprintf(buf, sizeof(buf), "arm %.1f mm from a part at pose %zu", (pc + 0.01) * 1e3, k);
+        r.why = buf;
+        return r;
+      }
+      cur = c.with(start, c.mine(q));
+      score(cur);
+    }
+    A = B;
+    r.reached = static_cast<int>(k) + 1;
+  }
+  r.ok = true;
+  return r;
+}
+
+void FollowDbg::step(Ctx &c, size_t k, int i, int n, const Eigen::Vector3d &T, const Eigen::Matrix3d &R,
+                     const Vec14 &q, double pe, double ae, double cl, double pc) {
+  Eigen::Isometry3d me, oth;
+  c.fk(q, me, oth);
+  const Vec7 x = c.mine(q);
+  std::fprintf(f, "{\"k\": %zu, \"i\": %d, \"n\": %d, ", k, i, n);
+  pose(f, "target", T, R);
+  std::fprintf(f, ", ");
+  pose(f, "reached", me.translation(), me.linear());
+  std::fprintf(f, ", \"q\": [%.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f], \"pe_mm\": %.3f, \"ae_deg\": %.3f, "
+                  "\"robot_clear_mm\": %.2f, \"parts_clear_mm\": %.2f}\n",
+               x[0], x[1], x[2], x[3], x[4], x[5], x[6], pe * 1e3, ae, cl * 1e3, pc * 1e3);
+}
+
+void FollowDbg::verdict(const FollowRes &r) {
+  if (!f) return;
+  std::fprintf(f, "{\"ok\": %s, \"why\": \"%s\", \"reached\": %d, \"w1\": %.4f, \"w2\": %.4f}\n",
+               r.ok ? "true" : "false", r.why.c_str(), r.reached, r.w1, r.w2);
+}
+
 }  // namespace
 
 // ───────────────────────── Planner ─────────────────────────
 
 Planner::Planner(const mjModel *m, const ffw_ik::CollisionCostConfig &col, Options opt) : opt_(opt) {
   nq_ = m->nq;
+  nmocap_ = m->nmocap;
   base_qpos_.assign(m->nq, 0.0);
+  base_mpos_.assign(3 * nmocap_, 0.0);
+  base_mquat_.assign(4 * nmocap_, 0.0);
+  for (int i = 0; i < nmocap_; ++i) base_mquat_[4 * i] = 1.0;
   for (int i = 0; i <= opt_.threads; ++i) ctx_.push_back(std::make_unique<Ctx>(m, col));
   for (int i = 1; i <= opt_.threads; ++i) workers_.emplace_back([this, i] { workerLoop(i); });
   manager_ = std::thread([this] { managerLoop(); });
@@ -671,18 +1067,36 @@ void Planner::managerLoop() {
   lowerPriority();
   for (;;) {
     Request r;
+    FoldRequest fr;
+    bool fold = false;
     {
       std::unique_lock<std::mutex> lk(mu_);
       mcv_.wait(lk, [this] {
         std::lock_guard<std::mutex> jl(jm_);
-        return stop_ || !pending_.empty();
+        return stop_ || !pending_.empty() || !pending_fold_.empty();
       });
       {
         std::lock_guard<std::mutex> jl(jm_);
         if (stop_) return;
       }
-      r = pending_.front();
-      pending_.pop();
+      if (!pending_.empty()) {
+        r = pending_.front();
+        pending_.pop();
+      } else {
+        fr = pending_fold_.front();
+        pending_fold_.pop();
+        fold = true;
+      }
+    }
+    if (fold) {
+      FoldResult f = planFold(fr);
+      std::printf("[fold] plan %d: %s in %.2f s (current %.3f, new %.3f rad) %s [%s]\n", f.id, f.kind.c_str(),
+                  f.solve_s, f.margin_cur, f.margin_new, f.why.c_str(), f.trace.c_str());
+      std::fflush(stdout);
+      std::lock_guard<std::mutex> lk(mu_);
+      done_fold_[f.id] = std::move(f);
+      while (done_fold_.size() > 8) done_fold_.erase(done_fold_.begin());
+      continue;
     }
     std::string trace;
     ffw_teleop::UnstickPlan p = plan(r, &trace);
@@ -719,6 +1133,306 @@ bool Planner::take(int id, ffw_teleop::UnstickPlan &out) {
   return true;
 }
 
+int Planner::requestFold(FoldRequest r) {
+  std::lock_guard<std::mutex> lk(mu_);
+  r.id = ++next_id_;
+  r.qpos = base_qpos_;
+  r.mocap_pos = base_mpos_;
+  r.mocap_quat = base_mquat_;
+  r.zones = zones_;
+  pending_fold_.push(r);
+  mcv_.notify_one();
+  return r.id;
+}
+
+bool Planner::takeFold(int id, FoldResult &out) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = done_fold_.find(id);
+  if (it == done_fold_.end()) return false;
+  out = it->second;  // kept: query may repeat
+  return true;
+}
+
+FoldResult Planner::planFold(const FoldRequest &rq) {
+  const auto t0 = Clock::now();
+  const auto deadline = t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(rq.budget));
+  std::ostringstream tr;
+  tr.precision(2);
+  tr << std::fixed;
+  FoldResult out;
+  out.id = rq.id;
+  Ctx &c = *ctx_[0];
+  Request R;
+  R.arm = rq.arm;
+  R.qpos = rq.qpos;
+  if (rq.start_q.size() == 7) c.armIntoQpos(rq.arm, rq.start_q, R.qpos);  // planned from where the task will start
+  R.q14 = c.q14FromQpos(R.qpos);
+  R.lift = c.liftFromQpos(rq.qpos);
+  const auto mpos = rq.mocap_pos, mquat = rq.mocap_quat;
+  const int excl = rq.exclude_female;
+  const bool held_on = rq.held_valid;
+  const Eigen::Isometry3d held = rq.held;
+  const std::vector<double> zones = rq.zones;
+  auto setup = [R, mpos, mquat, excl, held_on, held, zones](Ctx &k) {
+    k.setBaseFromRequest(R.qpos, R);
+    k.setZones(zones);
+    k.setParts(mpos, mquat, excl);
+    k.setHeld(held_on, held);
+    k.setUseParts(false);
+  };
+  setup(c);
+  const int arm = rq.arm;
+  const Vec14 q14 = R.q14;
+  const Vec7 qme = q14.segment<7>(7 * arm), qo = q14.segment<7>(7 * (1 - arm));
+  Eigen::Isometry3d P0, PO;
+  c.fk(q14, P0, PO);
+  const double cmin = std::min(-5e-3, c.clearance(q14) - 1e-3);
+  auto finish = [&](const std::string &kind, const std::string &why) {
+    out.kind = kind;
+    out.why = why;
+    out.solve_s = secSince(t0);
+    out.trace = tr.str();
+    c.setUseParts(false);
+    return out;
+  };
+  if (rq.poses.empty()) return finish("none", "no poses");
+  if (!c.nPartGeoms()) tr << "no part geoms in the model; ";
+  tr << (c.heldChecked() ? "held male checked; " : "no held male; ");
+
+  // 1. the current fold first: most locks end here (no sampling, quick)
+  const auto poses = rq.poses;
+  const FollowRes cur = submit([=](Ctx &k) {
+                          setup(k);
+                          return followPoses(k, q14, poses, cmin, deadline);
+                        }).get();
+  out.margin_cur = cur.ok ? cur.w2 : -1;
+  out.min_cur = cur.ok ? cur.w1 : -1;
+  out.reach_cur = cur.reached;
+  tr << "current " << secSince(t0) << "s (" << (cur.ok ? "ok" : cur.why) << ")";
+  if (cur.ok && cur.w2 >= rq.tight) return finish("current_ok", "");
+
+  // 1b. posture guard: the elbow swivel first (the gripper does not move at all)
+  if (rq.swivel) {
+    std::vector<std::future<std::vector<Vec7>>> ws;
+    for (int sg = -1; sg <= 1; sg += 2)
+      ws.push_back(submit([=](Ctx &k) {
+        setup(k);
+        return swivelWalk(k, q14, sg, 0.02, 120, cmin);
+      }));
+    std::vector<std::vector<Vec7>> walks;
+    for (auto &w : ws) walks.push_back(w.get());
+    struct SC { int w, i; };
+    std::vector<SC> sc;
+    for (int w = 0; w < 2; ++w)
+      for (int i = 5; i < static_cast<int>(walks[w].size()); i += 5) sc.push_back({w, i});
+    std::vector<std::future<FollowRes>> sf;
+    for (const auto &x : sc) {
+      const Vec14 s = c.with(q14, walks[x.w][x.i]);
+      sf.push_back(submit([=](Ctx &k) {
+        setup(k);
+        return followPoses(k, s, poses, cmin, deadline);
+      }));
+    }
+    int best = -1;
+    FollowRes bres;
+    const double need_s = cur.ok ? cur.w2 + rq.gain : 0.0;
+    for (size_t j = 0; j < sf.size(); ++j) {
+      const FollowRes f = sf[j].get();
+      const bool better = rq.partial ? (f.reached >= cur.reached + rq.partial_gain || (f.ok && cur.ok && f.w2 >= need_s))
+                                     : (f.ok && f.w2 >= need_s);
+      if (!better) continue;
+      const bool beats = best < 0 || (rq.partial && f.reached != bres.reached ? f.reached > bres.reached
+                                                                                : f.w2 > bres.w2 + 0.02 ||
+                                                                                      (std::abs(f.w2 - bres.w2) <= 0.02 &&
+                                                                                       sc[j].i < sc[best].i));
+      if (beats) {
+        best = static_cast<int>(j);
+        bres = f;
+      }
+    }
+    tr << "; swivel " << secSince(t0) << "s (" << walks[0].size() - 1 << "/" << walks[1].size() - 1 << " steps, "
+       << sc.size() << " tried)";
+    if (best >= 0) {
+      const auto &W = walks[sc[best].w];
+      std::vector<Vec7> Q(W.begin(), W.begin() + sc[best].i + 1);
+      double ex, ang, clr;
+      assess(c, Q, qo, P0, ex, ang, clr);
+      const Spline7 sp(linspace(0, 1, static_cast<int>(Q.size())), Q);
+      const std::vector<double> su = smoothTopp(sp, rq.vmax, rq.amax, {});
+      out.X.clear();
+      for (double s : su) out.X.push_back(sp(s));
+      out.q_end = Q.back();
+      out.reach_new = bres.reached;
+      out.margin_new = bres.w2;
+      out.min_new = bres.w1;
+      out.duration_s = out.X.size() / 100.0;
+      out.excursion_mm = ex * 1e3;
+      out.parts_clear_mm = clr * 1e3;
+      tr << "; swivel switch " << sc[best].i << " steps";
+      return finish("switch", cur.ok ? "second-closest joint " + std::to_string(cur.w2).substr(0, 5) + " rad from its limit"
+                                     : cur.why);
+    }
+  }
+
+  // 2. other folds holding the current gripper pose (parallel): the redundancy sweep (j1, j3, j7) + random seeds
+  std::vector<std::future<std::vector<Vec7>>> fs;
+  for (int k : {0, 2, 6})
+    for (int ch = 0; ch < 4; ++ch) {
+      const int ns = opt_.sweep_slices, i0 = ns * ch / 4, i1 = ns * (ch + 1) / 4;
+      fs.push_back(submit([=](Ctx &kx) {
+        setup(kx);
+        return sweepFolds(kx, q14, k, i0, i1, ns, cmin);
+      }));
+    }
+  {
+    const int S = opt_.seeds, C = 7;
+    int start = 0;
+    for (int ch = 0; ch < C; ++ch) {
+      const int len = S / C + (ch < S % C ? 1 : 0);
+      std::vector<int> idx(len);
+      std::iota(idx.begin(), idx.end(), start);
+      start += len;
+      fs.push_back(submit([=](Ctx &k) {
+        setup(k);
+        return sampleFolds(k, q14, idx, cmin);
+      }));
+    }
+  }
+  std::vector<Vec7> cands;
+  for (auto &f : fs)
+    for (auto &e : f.get()) cands.push_back(e);
+  std::vector<Vec7> uniq;
+  for (const auto &e : cands) {
+    bool far = true;
+    for (const auto &u : uniq) far = far && (e - u).cwiseAbs().maxCoeff() > 0.3;
+    if (far) uniq.push_back(e);
+    if (uniq.size() >= 16) break;
+  }
+  out.n_folds = static_cast<int>(uniq.size());
+  tr << "; folds " << secSince(t0) << "s (" << uniq.size() << ")";
+
+  // 3. follow the poses from each fold (parallel)
+  std::vector<std::future<FollowRes>> ff;
+  for (const auto &e : uniq) {
+    const Vec14 s = c.with(q14, e);
+    ff.push_back(submit([=](Ctx &k) {
+      setup(k);
+      return followPoses(k, s, poses, cmin, deadline);
+    }));
+  }
+  std::vector<FollowRes> fr;
+  for (auto &f : ff) fr.push_back(f.get());
+  tr << "; follow " << secSince(t0) << "s";
+
+  // 4. the better folds, best first
+  const double need = cur.ok ? cur.w2 + rq.gain : 0.0;
+  std::vector<int> order;
+  for (size_t i = 0; i < uniq.size(); ++i) {
+    const bool better = rq.partial ? (fr[i].reached >= cur.reached + rq.partial_gain ||
+                                      (fr[i].ok && cur.ok && fr[i].w2 >= need))
+                                   : (fr[i].ok && fr[i].w2 >= need);
+    if (better) order.push_back(static_cast<int>(i));
+    tr << "; fold " << i << ": " << (fr[i].ok ? "all, w2 " + std::to_string(fr[i].w2).substr(0, 5) : fr[i].why)
+       << " (" << fr[i].reached << "/" << poses.size() << ")";
+  }
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+    if (rq.partial && fr[a].reached != fr[b].reached) return fr[a].reached > fr[b].reached;
+    if (std::abs(fr[a].w2 - fr[b].w2) > 0.02) return fr[a].w2 > fr[b].w2;
+    return (uniq[a] - qme).norm() < (uniq[b] - qme).norm();
+  });
+  const std::string why_cur = cur.ok ? "second-closest joint " + std::to_string(cur.w2).substr(0, 5) + " rad from its limit"
+                                     : cur.why;
+  if (order.empty()) return finish("none", "no better fold (current: " + why_cur + ")");
+
+  // 5. the switch: detour holding the gripper (and the male) where it is; parts are obstacles for the whole arm.
+  // The detour moves the hand a few cm: with the male already next to a neighbor it cannot be made collision-free
+  // here (and trying costs the whole budget) -> the caller switches higher up instead.
+  double cap = rq.max_excursion;
+  {
+    const double hd = c.heldDistAt(q14);
+    // beyond the 5 cm part-distance range (held male and whole arm): a larger hand swing during the switch is allowed
+    const double pc = c.partsClearance(q14, true) + 0.01;
+    tr << "; parts: male " << hd * 1e3 << " mm, arm " << pc * 1e3 << " mm";
+    if (rq.max_excursion_free > cap && hd > 0.045 && pc > 0.045) {  // distances saturate at 5 cm; the swing is collision-checked anyway
+      cap = rq.max_excursion_free;
+      tr << "; free space: hand may swing " << cap * 1e3 << " mm";
+    }
+    if (hd < kHeldRoom) {
+      char b[96];
+      std::snprintf(b, sizeof(b), "no collision-free switch here: the male is %.0f mm from a part (needs %.0f)",
+                    hd * 1e3, kHeldRoom * 1e3);
+      tr << "; " << b;
+      return finish("none", std::string(b) + " (current: " + why_cur + ")");
+    }
+  }
+  c.setUseParts(true);
+  const double cminp = std::min(-5e-3, c.clearance(q14) - 1e-3);
+  for (int i : order) {
+    if (Clock::now() > deadline) {
+      tr << "; budget used up";
+      break;
+    }
+    // one switch, not two: slide the chosen fold along its own elbow swing (hand fixed) to its roomiest point that
+    // still follows the poses, so no second "tight" switch is needed right after this one
+    Vec7 e = uniq[i];
+    {
+      auto w2of = [&](const Vec7 &x) {
+        double m[7];
+        for (int j = 0; j < 7; ++j) m[j] = std::min(x[j] - c.lo(j), c.hi(j) - x[j]);
+        std::sort(m, m + 7);
+        return m[1];
+      };
+      double best = w2of(e);
+      Vec7 cand = e;
+      for (int sgn : {1, -1}) {
+        const std::vector<Vec7> w = swivelWalk(c, c.with(q14, e), sgn, 0.02, 60, cmin);
+        for (const auto &x : w)
+          if (w2of(x) > best + 0.02) { best = w2of(x); cand = x; }
+      }
+      if ((cand - e).cwiseAbs().maxCoeff() > 1e-6) {
+        const FollowRes f2 = followPoses(c, c.with(q14, cand), poses, cmin, deadline);
+        if (f2.reached >= fr[i].reached) {
+          tr << "; fold " << i << " slid to its roomiest point (2nd margin " << w2of(e) << " -> " << best << ")";
+          e = cand;
+        }
+      }
+    }
+    auto t1 = Clock::now();
+    double ex, ang, clr;
+    std::vector<Vec7> Q = detour(c, qme, e, qo, P0, cminp, deadline);
+    assess(c, Q, qo, P0, ex, ang, clr);
+    tr << "; detour " << i << " " << secSince(t1) << "s clr " << clr * 100 << "cm ex " << ex * 100 << "cm";
+    if (clr < cminp) {
+      t1 = Clock::now();
+      Q = detour(c, qme, e, qo, P0, cminp, deadline, &Q, true);
+      assess(c, Q, qo, P0, ex, ang, clr);
+      tr << " +col " << secSince(t1) << "s clr " << clr * 100 << "cm";
+      if (clr < cminp) continue;
+    }
+    if (cap > 0 && ex > cap) {
+      tr << " (hand would move " << ex * 1e3 << " mm > " << cap * 1e3 << ")";
+      continue;
+    }
+    const Spline7 sp(linspace(0, 1, static_cast<int>(Q.size())), Q);
+    const std::vector<double> su = smoothTopp(sp, rq.vmax, rq.amax, {});
+    out.X.clear();
+    for (double s : su) {
+      Vec7 x = sp(s);
+      for (int j = 0; j < 7; ++j) x[j] = std::clamp(x[j], c.lo(j) + 1e-3, c.hi(j) - 1e-3);
+      out.X.push_back(x);
+    }
+    out.q_end = e;
+    out.reach_new = fr[i].reached;
+    out.margin_new = fr[i].w2;
+    out.min_new = fr[i].w1;
+    out.duration_s = out.X.size() / 100.0;
+    out.excursion_mm = ex * 1e3;
+    out.parts_clear_mm = clr * 1e3;
+    return finish("switch", why_cur);
+  }
+  return finish("none", "no collision-free switch (current: " + why_cur + ")");
+}
+
 ffw_teleop::UnstickPlan Planner::plan(const Request &rq, std::string *trace) {
   const auto t0 = Clock::now();
   const auto deadline = t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(opt_.budget));
@@ -729,33 +1443,29 @@ ffw_teleop::UnstickPlan Planner::plan(const Request &rq, std::string *trace) {
   out.id = rq.id;
   Ctx &c = *ctx_[0];
   std::vector<double> base = rq.qpos;
+  std::vector<double> zones_now;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    zones_now = zones_;
+  }
   c.setBaseFromRequest(base, rq);
+  c.setZones(zones_now);
   const int arm = rq.arm;
   const Vec14 q14 = rq.q14;
   const Eigen::Vector3d dv = rq.dir.normalized();
   const Vec7 qo = q14.segment<7>(7 * (1 - arm));
 
-  // line length: room left in the session box along the push
   Eigen::Isometry3d P0, PO;
   c.fk(q14, P0, PO);
-  const Eigen::Vector3d rel = P0.translation() - c.armBase();
-  double dist = 0;
-  auto inside = [&](const Eigen::Vector3d &p) {
-    for (int k = 0; k < 3; ++k)
-      if (p[k] < kBox[arm][2 * k] || p[k] > kBox[arm][2 * k + 1]) return false;
-    return true;
-  };
-  while (dist < kLineMax && inside(rel + dv * (dist + kStep))) dist += kStep;
+  const double dist = kLineMax;  // how far it actually gets is the line's reach
   out.dist = dist;
-  if (dist < 0.01) {
-    out.kind = "edge";
-    out.solve_s = secSince(t0);
-    return out;
-  }
   const double cmin = std::min(-5e-3, c.clearance(q14) - 1e-3);
 
   // 1. the line from here + fold sampling, in parallel
-  auto setup = [base, rq](Ctx &k) { k.setBaseFromRequest(base, rq); };
+  auto setup = [base, rq, zones_now](Ctx &k) {
+    k.setBaseFromRequest(base, rq);
+    k.setZones(zones_now);
+  };
   auto f_cur = submit([=](Ctx &k) {
     setup(k);
     return tiltLine(k, q14, dv, dist);
@@ -899,7 +1609,11 @@ ffw_teleop::UnstickPlan Planner::plan(const Request &rq, std::string *trace) {
     }
     const std::vector<double> su = smoothTopp(sp, rq.vmax, rq.amax, cap);
     out.X.reserve(su.size());
-    for (double s : su) out.X.push_back(sp(s));
+    for (double s : su) {  // spline overshoot between waypoints must not cross a joint limit
+      Vec7 x = sp(s);
+      for (int j = 0; j < 7; ++j) x[j] = std::clamp(x[j], c.lo(j) + 1e-3, c.hi(j) - 1e-3);
+      out.X.push_back(x);
+    }
     out.nj = static_cast<int>(std::lower_bound(su.begin(), su.end(), uj) - su.begin());
     out.solve_s = secSince(t0);
     if (trace) *trace = tr.str();

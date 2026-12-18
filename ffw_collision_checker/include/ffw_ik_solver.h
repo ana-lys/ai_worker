@@ -99,6 +99,19 @@ struct SolverConfig {
   // per-step joint motion normalised by each joint's half range (unlimited
   // joints use pi).
   double joint_change_weight = 0.0;
+  // Joint posture target: posture_weight * 1/2 sum_i (q_i + dq_i - posture_target_i)^2 over the DOFs with a
+  // finite target (per DOF, nv long; NaN = none). Its gradient is a secondary term (projected into the EE null
+  // space with project_secondary), so it moves the elbow / wrist posture, not the hand. Off by default; the IK node
+  // sets it from /ik_solver/posture_target (the SMTM remove follows the insert's own joint path).
+  double posture_weight = 0.0;
+  std::vector<double> posture_target;
+  // Joint-limit room (2026-12-15): an arm joint within limit_room_band (rad) of a limit is pushed away from it by up
+  // to limit_room_step rad per solve, through the EE null space (project_secondary) -> the elbow swivel / wrist
+  // arrangement drifts toward room while the hand tracks, instead of the arm settling into whichever posture is
+  // nearest (and then a dead end).  Weight 0 = off.  Arm joints only (name contains "arm_").
+  double limit_room_weight = 0.0;
+  double limit_room_band = 0.35;
+  double limit_room_step = 0.003;
   // Project the secondary gradients (arm-fold attractor, gravity effort,
   // manipulability null space) through N = I - J^+ J of the EE task over the
   // unfrozen DOFs, so they can only move the arm in ways that leave the EE
@@ -122,6 +135,9 @@ struct CollisionCostConfig {
   // Per-pair d_safe overrides; the first matching entry wins, every other
   // contact uses collision_margin.
   std::vector<PairMargin> pair_margins;
+  // d_safe for contacts with a keep-out zone box (geom name zone_*; smtm_zones.hpp). Absolute: collision_scale does
+  // not touch it. < 0 = collision_margin. The boxes stand for real fixtures, so the arm only needs real clearance.
+  double zone_margin = -1.0;
   double cbf_alpha = 0.5; // How aggressively to enforce the safe margin
   double slack_penalty =
       1e6; // Massive penalty for getting too close (infeasibility fallback)
@@ -348,6 +364,7 @@ private:
                     double h, Eigen::VectorXd &dq_out);
 
   // Dynamic Null-Space Injection State
+  std::vector<char> room_dof_;  // limit_room: arm DOFs (built on first use)
   double nullspace_time_ = 0.0;
   std::vector<double> nullspace_phase_offsets_;
   std::vector<double> nullspace_frequencies_;

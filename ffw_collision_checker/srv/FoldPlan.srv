@@ -1,0 +1,24 @@
+# Arm configuration (IK fold) switch for a coming task, planned and played by ffw_ik_solver_teleop.
+# command: plan   -> id (planning starts in the background; poses + options below)
+#          query  -> state of plan id: planning | current_ok | switch | none (+ json details)
+#          play   -> play switch plan id (the arm must still be where it was planned); state playing
+#          status -> playing | done | cancelled | idle (+ json progress)
+#          cancel -> stop a playing switch smoothly where it is
+string command
+int32 id
+string arm                      # right (default) | left
+geometry_msgs/Pose[] poses      # gripper-site targets in the IK world frame, in the order the hand will visit them
+float64 tight                   # rad, 0 = 0.08
+float64 gain                    # rad, 0 = 0.03
+float64 vmax                    # rad/s, 0 = 0.6
+float64 amax                    # rad/s^2, 0 = 1.5
+float64 budget                  # s, 0 = 10
+int32 exclude_female            # 0-based target female (not an obstacle), -1 = none
+bool held_valid                 # the male is in the hand: check it against the parts with the arm
+geometry_msgs/Pose held         # its part-frame pose (x forward, y left, z up) in the gripper-site frame
+float64[] start_q               # this arm's 7 joints to plan from (where it will be when the task starts); empty = now
+---
+bool success
+int32 id
+string state
+string json

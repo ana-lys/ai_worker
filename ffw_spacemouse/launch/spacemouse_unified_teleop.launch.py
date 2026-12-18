@@ -341,13 +341,12 @@ def launch_setup(context):
             raise RuntimeError('ik_scene:= cannot be combined with right_wall/no_finger.')
         ik_scene = ik_scene_override
     print(f'[spacemouse_unified_teleop] IK scene: {ik_scene}')
-    nodes.append(
-        Node(
-            package='ffw_collision_checker',
-            executable='ffw_ik_solver_teleop',
-            name='ffw_ik_solver_teleop',
-            output='screen',
-            parameters=[{
+    ik_solver_node = Node(
+        package='ffw_collision_checker',
+        executable='ffw_ik_solver_teleop',
+        name='ffw_ik_solver_teleop',
+        output='screen',
+        parameters=[{
                 'hardware_mode': hardware_mode,
                 'robot_model': robot_model,
                 'quest_debug_solver': quest_debug_solver,
@@ -364,9 +363,19 @@ def launch_setup(context):
                 'ik_tolerance': float(LaunchConfiguration('ik_tolerance').perform(context)),
                 'fine_step': float(LaunchConfiguration('fine_step').perform(context)),
                 'accel_limit': float(LaunchConfiguration('accel_limit').perform(context)),
+                'unstick_max_vel': float(LaunchConfiguration('unstick_max_vel').perform(context)),
+                'unstick_max_acc': float(LaunchConfiguration('unstick_max_acc').perform(context)),
+                'unstick_line_speed': float(LaunchConfiguration('unstick_line_speed').perform(context)),
+                'smtm_parts_topic': LaunchConfiguration('smtm_parts_topic').perform(context),
+                'smtm_parts_shm': LaunchConfiguration('smtm_parts_shm').perform(context),
+                'smtm_parts_frame': LaunchConfiguration('smtm_parts_frame').perform(context),
+                'smtm_sim': LaunchConfiguration('smtm_sim').perform(context).lower() in ('true', '1', 'yes'),
+                'wait_for_stable_joint_states':
+                    LaunchConfiguration('wait_for_stable_joint_states').perform(context).lower() in ('true', '1', 'yes'),
+                'smtm_view_config': LaunchConfiguration('smtm_view_config').perform(context),
             }]
-        )
     )
+    nodes.append(ik_solver_node)
 
     # ZMQ HIL gateway (external controller <-> robot link). Binds the two
     # observation rails: Obs (EE poses + grippers + relayed /joint_states)
@@ -429,6 +438,18 @@ def launch_setup(context):
             )
         )
 
+    # Shut down the whole launch cleanly when the IK viewer window is closed
+    nodes.append(
+        RegisterEventHandler(
+            event_handler=OnProcessExit(
+                target_action=ik_solver_node,
+                on_exit=[
+                    EmitEvent(event=Shutdown(reason='IK viewer window closed'))
+                ]
+            )
+        )
+    )
+
     # Failsafe shutdown event — registered against the base_teleop_node
     if hardware_mode:
         nodes.append(
@@ -472,6 +493,33 @@ def generate_launch_description():
             description='IK convergence tolerance in m (-1 = static 2.5e-3). Sim-tested: 0.0001.'),
         DeclareLaunchArgument('fine_step', default_value='0',
             description='Continuous fine step near the target (0 = off). Sim-tested: 0.8 (fine_radius 5 mm).'),
+        DeclareLaunchArgument('unstick_max_vel', default_value='2.0',
+            description='Auto-unstick plan timing: joint speed limit (rad/s)'),
+        DeclareLaunchArgument('unstick_max_acc', default_value='6.0',
+            description='Auto-unstick plan timing: joint acceleration limit (rad/s^2)'),
+        DeclareLaunchArgument('unstick_line_speed', default_value='0.10',
+            description='Auto-unstick plan timing: gripper speed along the push (m/s)'),
+        DeclareLaunchArgument('smtm_parts_topic', default_value='off',
+                              description='SMTM connector mode: live detected parts + measured jaw from '
+                                          '<topic>/<part>/pose, <topic>/gripper_r/jaw (e.g. /detection/live; off = normal)'),
+        DeclareLaunchArgument('smtm_parts_shm', default_value='off',
+                              description='SMTM connector mode: detector result in /dev/shm/<name>_out, same PC '
+                                          '(e.g. smmt_live_cam0; off = not used)'),
+        DeclareLaunchArgument('smtm_parts_frame', default_value='cam',
+                              description='cam = part poses in the wrist camera frame, placed with the model camera FK; '
+                                          'mujoco = the detector world poses'),
+        DeclareLaunchArgument('smtm_sim', default_value='false',
+                              description='Simulated SMTM connector rack instead of the detector: 6 females in a row '
+                                          'in front of the robot + the male clamped in the right gripper (display only; '
+                                          'for camera tuning and aiming tests in simulation)'),
+        DeclareLaunchArgument('smtm_view_config', default_value='',
+                              description='JSON with the bottom split-view cameras (relative to the selected female), '
+                                          'written by the viewer "Save views" button. Empty = '
+                                          '~/.config/ffw/smtm_split_cams.json when it exists, else the model cameras'),
+        DeclareLaunchArgument('wait_for_stable_joint_states', default_value='true',
+                              description='Startup: wait for a steady /joint_states stream (>=95 Hz over 1 s) before '
+                                          'snapping the model to the robot. false = sync on the first joint state '
+                                          '(fake robot / simulation: saves ~2 s; smtm_sim.sh sets it)'),
         DeclareLaunchArgument('accel_limit', default_value='0',
             description='Uniform joint acceleration cap, rad/s^2 (0 = off). Sim-tested: 15.'),
         DeclareLaunchArgument('block_sideways', default_value='false',
